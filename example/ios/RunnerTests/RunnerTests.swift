@@ -900,6 +900,7 @@ final class AVPlayerManagerSessionTests: XCTestCase {
     )
 
     manager.initialize(config: config(manageAudioSession: true, muted: false))
+    try addAudioController(to: manager)
 
     XCTAssertEqual(session.category, .playback)
     XCTAssertFalse(session.categoryOptions.contains(.duckOthers))
@@ -1503,7 +1504,7 @@ final class AVPlayerManagerSessionTests: XCTestCase {
     XCTAssertTrue(activations.last?.1.contains(.notifyOthersOnDeactivation) == true)
   }
 
-  func testDisposingAudibleManagersRestoresTheRemainingSharedAudioPolicy() {
+  func testDisposingAudibleManagersRestoresTheRemainingSharedAudioPolicy() throws {
     let session = AVAudioSession.sharedInstance()
     defer { try? session.setCategory(.playback, mode: .moviePlayback, options: []) }
     var activations: [Bool] = []
@@ -1513,7 +1514,9 @@ final class AVPlayerManagerSessionTests: XCTestCase {
     let exclusive = makeManager(audioSession: audioSession)
 
     mixing.initialize(config: config(muted: false))
+    try addAudioController(to: mixing)
     exclusive.initialize(config: config(muted: false, handleAudioFocus: true))
+    try addAudioController(to: exclusive)
     muted.initialize(config: config(muted: true))
     XCTAssertEqual(session.category, .playback)
     XCTAssertFalse(session.categoryOptions.contains(.mixWithOthers))
@@ -1530,6 +1533,34 @@ final class AVPlayerManagerSessionTests: XCTestCase {
 
     muted.disposeAll()
     XCTAssertEqual(activations, [true, false])
+  }
+
+  func testEmptyFeedDoesNotTakeAudioFocusFromAMixingFeed() throws {
+    let session = AVAudioSession.sharedInstance()
+    defer { try? session.setCategory(.playback, mode: .moviePlayback, options: []) }
+    let audioSession = SharedAudioSession { _, _ in }
+    let mixing = makeManager(audioSession: audioSession)
+    let exclusive = makeManager(audioSession: audioSession)
+    defer {
+      exclusive.disposeAll()
+      mixing.disposeAll()
+    }
+
+    mixing.initialize(config: config(muted: false))
+    try addAudioController(to: mixing)
+    exclusive.initialize(config: config(muted: false, handleAudioFocus: true))
+    XCTAssertEqual(session.category, .playback)
+    XCTAssertTrue(session.categoryOptions.contains(.mixWithOthers))
+
+    try addAudioController(to: exclusive)
+    XCTAssertFalse(session.categoryOptions.contains(.mixWithOthers))
+
+    exclusive.disposeController(controllerId: 1)
+    XCTAssertEqual(session.category, .playback)
+    XCTAssertTrue(session.categoryOptions.contains(.mixWithOthers))
+
+    mixing.disposeController(controllerId: 1)
+    XCTAssertEqual(session.category, .ambient)
   }
 
   func testHostOwnedAudioSessionIsNeverActivatedOrDeactivated() {
@@ -1654,6 +1685,13 @@ final class AVPlayerManagerSessionTests: XCTestCase {
 
   private func pumpRunLoop(_ seconds: TimeInterval) {
     RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+  }
+
+  private func addAudioController(to manager: AVPlayerManager) throws {
+    try manager.setSources([
+      RegisteredSource(id: "clip", uri: "file:///dev/null", rank: 0, kind: .auto, headers: [:])
+    ])
+    try manager.createController(controllerId: 1, sourceId: "clip", autoPlay: false, looping: false)
   }
 
   private func makeManager(

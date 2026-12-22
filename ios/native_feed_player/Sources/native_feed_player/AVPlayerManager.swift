@@ -881,13 +881,9 @@ final class AVPlayerManager {
     configureAudioSession()
   }
 
-  /// Whether any live controller can be heard; with none, the configured
-  /// default for future controllers decides.
+  /// Whether any live controller can be heard.
   private var hasAudibleOutput: Bool {
-    guard !controllers.isEmpty else {
-      return !muted && volume > 0
-    }
-    return controllers.values.contains { !$0.isMuted && $0.targetVolume > 0 }
+    controllers.values.contains { !$0.isMuted && $0.targetVolume > 0 }
   }
 
   private func configureAudioSession() {
