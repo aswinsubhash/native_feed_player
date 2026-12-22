@@ -1,7 +1,11 @@
-## 0.1.0
+## 0.1.0-beta.1
 
-Initial public release.
+First public beta for Android and iOS. The API may change before 1.0.
 
+- Keep iOS playback running during cache eviction and hand cancelled transfer slots to waiting requests.
+- Retry failed Android cache initialization and let uncached sessions preload independently.
+- Preserve backward scroll direction across feed updates that retain the visible source.
+- Reconcile native releases during controller creation and distinguish disposal from engine detachment.
 - Keep source ranks dense after removals so later pages retain correct preload ordering.
 - Wait for in-flight controller disposal before returning or rebuilding a controller.
 - Bound iOS prepared items and release stale loader contexts with them.

@@ -9,8 +9,8 @@ disk, and reporting whether any of it is working.
 
 ## Status
 
-Under active development. The API is not yet stable and breaking changes should
-be expected before 1.0.
+**Public beta.** The API may change before 1.0. Physical-device performance
+validation is still in progress. Test on your target devices before shipping.
 
 What works today:
 
@@ -32,6 +32,12 @@ What works today:
 - First-frame latency, rebuffer count, and dropped-frame metrics
 
 ## Quick start
+
+Install the beta in your Flutter app:
+
+```sh
+flutter pub add native_feed_player:0.1.0-beta.1
+```
 
 ```dart
 import 'package:native_feed_player/native_feed_player.dart';

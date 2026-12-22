@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'native_feed_player'
-  s.version          = '0.1.0'
+  s.version          = '0.1.0-beta.1'
   s.summary          = 'Native video playback for scrollable Flutter feeds.'
   s.description      = <<-DESC
 Feed-oriented video playback backed by AVPlayer on iOS and Media3 ExoPlayer on
