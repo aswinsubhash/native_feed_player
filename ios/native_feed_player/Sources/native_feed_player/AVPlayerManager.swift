@@ -69,6 +69,42 @@ struct AdaptivePreloadPolicy {
   }
 }
 
+/// Shares one audio-session activation between managers: the first claim
+/// activates the session and the last release deactivates it.
+final class SharedAudioSession {
+  typealias SetActive = (Bool, AVAudioSession.SetActiveOptions) throws -> Void
+
+  static let shared = SharedAudioSession {
+    try AVAudioSession.sharedInstance().setActive($0, options: $1)
+  }
+
+  private let setActive: SetActive
+  private let lock = NSLock()
+  private var owners = 0
+
+  init(setActive: @escaping SetActive) {
+    self.setActive = setActive
+  }
+
+  func claim() throws {
+    try lock.withLock {
+      if owners == 0 {
+        try setActive(true, [])
+      }
+      owners += 1
+    }
+  }
+
+  func release() {
+    lock.withLock {
+      owners -= 1
+      if owners == 0 {
+        try? setActive(false, [.notifyOthersOnDeactivation])
+      }
+    }
+  }
+}
+
 /// Owns `AVPlayer` instances, preload scheduling, and eviction.
 /// All mutable manager state is owned by the main dispatch queue.
 final class AVPlayerManager {
@@ -214,7 +250,7 @@ final class AVPlayerManager {
 
   private let makePlayer: () -> AVQueuePlayer
   private let loadLoopAsset: LoopAssetLoader
-  private let setAudioSessionActive: (Bool, AVAudioSession.SetActiveOptions) throws -> Void
+  private let audioSession: SharedAudioSession
   private let applicationState: () -> UIApplication.State
   private var isBackgrounded = false
   private let registry = FeedSourceRegistry()
@@ -241,8 +277,6 @@ final class AVPlayerManager {
   private var volume: Float = 1.0
   private var handleAudioFocus: Bool = true
   private var manageAudioSession: Bool = true
-  private static let audioSessionLock = NSLock()
-  private static var audioSessionOwners = 0
   /// Whether this manager holds an activation for the shared audio session.
   private var audioSessionActivated = false
 
@@ -286,14 +320,12 @@ final class AVPlayerManager {
     makePlayer: @escaping () -> AVQueuePlayer = { AVQueuePlayer() },
     loadLoopAsset: @escaping LoopAssetLoader = AVPlayerManager.loadLoopAssetMetadata,
     applicationState: @escaping () -> UIApplication.State = { UIApplication.shared.applicationState },
-    setAudioSessionActive: @escaping (Bool, AVAudioSession.SetActiveOptions) throws -> Void = {
-      try AVAudioSession.sharedInstance().setActive($0, options: $1)
-    }
+    audioSession: SharedAudioSession = .shared
   ) {
     self.makePlayer = makePlayer
     self.loadLoopAsset = loadLoopAsset
     self.applicationState = applicationState
-    self.setAudioSessionActive = setAudioSessionActive
+    self.audioSession = audioSession
     self.resourceLoader = CachingResourceLoader(queue: resourceLoaderQueue)
     self.onState = onState
     self.onReleased = onReleased
@@ -867,13 +899,8 @@ final class AVPlayerManager {
         }
       }
       if !audioSessionActivated {
-        try Self.audioSessionLock.withLock {
-          if Self.audioSessionOwners == 0 {
-            try setAudioSessionActive(true, [])
-          }
-          Self.audioSessionOwners += 1
-          audioSessionActivated = true
-        }
+        try audioSession.claim()
+        audioSessionActivated = true
       }
     } catch {
       // Audio-session failure does not stop playback.
@@ -882,13 +909,8 @@ final class AVPlayerManager {
 
   private func deactivateAudioSession() {
     guard manageAudioSession, audioSessionActivated else { return }
-    Self.audioSessionLock.withLock {
-      audioSessionActivated = false
-      Self.audioSessionOwners -= 1
-      if Self.audioSessionOwners == 0 {
-        try? setAudioSessionActive(false, [.notifyOthersOnDeactivation])
-      }
-    }
+    audioSessionActivated = false
+    audioSession.release()
   }
 
   // MARK: - App lifecycle

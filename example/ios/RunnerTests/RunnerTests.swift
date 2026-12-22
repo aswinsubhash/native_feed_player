@@ -1461,7 +1461,7 @@ final class AVPlayerManagerSessionTests: XCTestCase {
 
   func testOwnedAudioSessionIsDeactivatedOnResetAndOwnershipTransferOnly() {
     var activations: [(Bool, AVAudioSession.SetActiveOptions)] = []
-    let manager = makeManager(setAudioSessionActive: { activations.append(($0, $1)) })
+    let manager = makeManager(audioSession: SharedAudioSession { activations.append(($0, $1)) })
     manager.initialize(config: config())
     XCTAssertEqual(activations.map { $0.0 }, [true])
     manager.initialize(config: config())
@@ -1478,7 +1478,7 @@ final class AVPlayerManagerSessionTests: XCTestCase {
 
   func testDisposeDeactivatesOwnedSessionExactlyOnce() {
     var activations: [(Bool, AVAudioSession.SetActiveOptions)] = []
-    let manager = makeManager(setAudioSessionActive: { activations.append(($0, $1)) })
+    let manager = makeManager(audioSession: SharedAudioSession { activations.append(($0, $1)) })
     manager.initialize(config: config())
     manager.disposeAll()
     manager.disposeAll()
@@ -1488,8 +1488,9 @@ final class AVPlayerManagerSessionTests: XCTestCase {
 
   func testDisposingOneManagerDoesNotDeactivateTheSharedAudioSession() {
     var activations: [(Bool, AVAudioSession.SetActiveOptions)] = []
-    let first = makeManager(setAudioSessionActive: { activations.append(($0, $1)) })
-    let second = makeManager(setAudioSessionActive: { activations.append(($0, $1)) })
+    let audioSession = SharedAudioSession { activations.append(($0, $1)) }
+    let first = makeManager(audioSession: audioSession)
+    let second = makeManager(audioSession: audioSession)
     first.initialize(config: config())
     second.initialize(config: config())
     XCTAssertEqual(activations.map { $0.0 }, [true])
@@ -1504,7 +1505,7 @@ final class AVPlayerManagerSessionTests: XCTestCase {
 
   func testHostOwnedAudioSessionIsNeverActivatedOrDeactivated() {
     var activations: [Bool] = []
-    let manager = makeManager(setAudioSessionActive: { active, _ in activations.append(active) })
+    let manager = makeManager(audioSession: SharedAudioSession { active, _ in activations.append(active) })
     manager.initialize(config: config(manageAudioSession: false))
     manager.disposeAll()
     XCTAssertTrue(activations.isEmpty)
@@ -1589,7 +1590,7 @@ final class AVPlayerManagerSessionTests: XCTestCase {
       onPosition: { positions[$0.controllerId, default: 0] += 1 },
       onMetrics: { _ in },
       onVideoSize: { _ in },
-      setAudioSessionActive: { _, _ in }
+      audioSession: SharedAudioSession { _, _ in }
     )
     var settings = config(manageAudioSession: false)
     settings.positionUpdateIntervalMs = 50
@@ -1631,9 +1632,7 @@ final class AVPlayerManagerSessionTests: XCTestCase {
     onState: @escaping AVPlayerManager.StateCallback = { _, _, _ in },
     loadLoopAsset: @escaping AVPlayerManager.LoopAssetLoader = AVPlayerManager.loadLoopAssetMetadata,
     applicationState: @escaping () -> UIApplication.State = { UIApplication.shared.applicationState },
-    setAudioSessionActive: @escaping (Bool, AVAudioSession.SetActiveOptions) throws -> Void = {
-      try AVAudioSession.sharedInstance().setActive($0, options: $1)
-    }
+    audioSession: SharedAudioSession = .shared
   ) -> AVPlayerManager {
     AVPlayerManager(
       onState: onState,
@@ -1643,7 +1642,7 @@ final class AVPlayerManagerSessionTests: XCTestCase {
       onVideoSize: { _ in },
       loadLoopAsset: loadLoopAsset,
       applicationState: applicationState,
-      setAudioSessionActive: setAudioSessionActive
+      audioSession: audioSession
     )
   }
 
@@ -3303,7 +3302,7 @@ final class LoopStateAndAudioSessionTests: XCTestCase {
     let manager = AVPlayerManager(
       onState: { _, state, _ in states.append(state) }, onReleased: { _, _ in }, onPosition: { _ in },
       onMetrics: { _ in }, onVideoSize: { _ in }, makePlayer: { player }, applicationState: { .active },
-      setAudioSessionActive: { _, _ in }
+      audioSession: SharedAudioSession { _, _ in }
     )
     manager.initialize(config: config(muted: true, manageAudioSession: false))
     defer { manager.disposeAll() }
@@ -3330,7 +3329,7 @@ final class LoopStateAndAudioSessionTests: XCTestCase {
   private func manager() -> AVPlayerManager {
     AVPlayerManager(
       onState: { _, _, _ in }, onReleased: { _, _ in }, onPosition: { _ in }, onMetrics: { _ in },
-      onVideoSize: { _ in }, setAudioSessionActive: { _, _ in }
+      onVideoSize: { _ in }, audioSession: SharedAudioSession { _, _ in }
     )
   }
 
