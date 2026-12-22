@@ -241,8 +241,9 @@ final class AVPlayerManager {
   private var volume: Float = 1.0
   private var handleAudioFocus: Bool = true
   private var manageAudioSession: Bool = true
-  /// Whether the plugin activated the audio session; re-activation is skipped
-  /// until the session is reset so policy updates do not block the main thread.
+  private static let audioSessionLock = NSLock()
+  private static var audioSessionOwners = 0
+  /// Whether this manager holds an activation for the shared audio session.
   private var audioSessionActivated = false
 
   /// Controllers paused by backgrounding, to be resumed on return.
@@ -866,8 +867,13 @@ final class AVPlayerManager {
         }
       }
       if !audioSessionActivated {
-        try setAudioSessionActive(true, [])
-        audioSessionActivated = true
+        try Self.audioSessionLock.withLock {
+          if Self.audioSessionOwners == 0 {
+            try setAudioSessionActive(true, [])
+          }
+          Self.audioSessionOwners += 1
+          audioSessionActivated = true
+        }
       }
     } catch {
       // Audio-session failure does not stop playback.
@@ -876,8 +882,13 @@ final class AVPlayerManager {
 
   private func deactivateAudioSession() {
     guard manageAudioSession, audioSessionActivated else { return }
-    audioSessionActivated = false
-    try? setAudioSessionActive(false, [.notifyOthersOnDeactivation])
+    Self.audioSessionLock.withLock {
+      audioSessionActivated = false
+      Self.audioSessionOwners -= 1
+      if Self.audioSessionOwners == 0 {
+        try? setAudioSessionActive(false, [.notifyOthersOnDeactivation])
+      }
+    }
   }
 
   // MARK: - App lifecycle

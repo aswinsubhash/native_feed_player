@@ -618,24 +618,35 @@ final class MediaDiskCache {
     entries.removeValue(forKey: key)
   }
 
-  /// Evicts least recently used unpinned entries until `bytes` more fit.
+  /// Evicts least recently used unpinned entries. If a new reservation
+  /// cannot fit, leaves the cache unchanged.
   private func makeRoomLocked(for bytes: Int64) -> Bool {
     let limit = budget
-    guard limit > 0 else {
+    guard limit > 0, bytes <= limit else {
       return false
     }
+    let target = limit - bytes
     var total = entryBytesLocked + reservedBytesLocked + retiredBytes
-    if total + bytes > limit {
-      let ordered = entries.values
-        .filter { pins[$0.key] == nil }
-        .sorted { $0.lastAccess < $1.lastAccess }
-      for entry in ordered where total + bytes > limit {
-        total -= entry.byteCount
-        removeEntryLocked(key: entry.key)
-      }
-      saveIndexLocked()
+    guard total > target else {
+      return true
     }
-    return total + bytes <= limit
+    let ordered = entries.values
+      .filter { pins[$0.key] == nil }
+      .sorted { $0.lastAccess < $1.lastAccess }
+    var evictionCount = 0
+    for entry in ordered {
+      total -= entry.byteCount
+      evictionCount += 1
+      if total <= target { break }
+    }
+    guard bytes == 0 || total <= target else {
+      return false
+    }
+    for entry in ordered.prefix(evictionCount) {
+      removeEntryLocked(key: entry.key)
+    }
+    saveIndexLocked()
+    return total <= target
   }
 
   /// Drops least recently used entries until the store fits the budget.

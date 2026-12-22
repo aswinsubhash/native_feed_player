@@ -1486,6 +1486,22 @@ final class AVPlayerManagerSessionTests: XCTestCase {
     XCTAssertTrue(activations.last?.1.contains(.notifyOthersOnDeactivation) == true)
   }
 
+  func testDisposingOneManagerDoesNotDeactivateTheSharedAudioSession() {
+    var activations: [(Bool, AVAudioSession.SetActiveOptions)] = []
+    let first = makeManager(setAudioSessionActive: { activations.append(($0, $1)) })
+    let second = makeManager(setAudioSessionActive: { activations.append(($0, $1)) })
+    first.initialize(config: config())
+    second.initialize(config: config())
+    XCTAssertEqual(activations.map { $0.0 }, [true])
+
+    second.disposeAll()
+    XCTAssertEqual(activations.map { $0.0 }, [true])
+
+    first.disposeAll()
+    XCTAssertEqual(activations.map { $0.0 }, [true, false])
+    XCTAssertTrue(activations.last?.1.contains(.notifyOthersOnDeactivation) == true)
+  }
+
   func testHostOwnedAudioSessionIsNeverActivatedOrDeactivated() {
     var activations: [Bool] = []
     let manager = makeManager(setAudioSessionActive: { active, _ in activations.append(active) })
@@ -2169,6 +2185,44 @@ final class CacheRegressionTests: XCTestCase {
     }
   }
 
+  func testAdoptionRejectedAfterOtherEngineEvictsClosesStaging() throws {
+    let uri = "https://example.invalid/evicted.mp4"
+    let client = cache.register(enabled: true, maxBytes: 16 * 1024 * 1024)
+    defer { cache.release(client) }
+    let prepared = try XCTUnwrap(loader.prepareURL(for: uri, headers: [:], client: client))
+    defer { loader.releaseURL(prepared) }
+    let identity = try XCTUnwrap(CachingResourceLoader.identity(from: prepared))
+    let reservation = try XCTUnwrap(cache.reserve(bytes: 3, identity: identity, client: client))
+    try Data([1, 2, 3]).write(to: reservation.url)
+    let staging = CachingResourceLoader.Staging(
+      reservation: reservation,
+      writeHandle: try FileHandle(forWritingTo: reservation.url),
+      readHandle: try FileHandle(forReadingFrom: reservation.url)
+    )
+    staging.coverage.insert(0..<3)
+    let transfer = CachingResourceLoader.Transfer(
+      identity: identity, requestIdentity: identity + MediaCacheIdentity.make(uri: uri, headers: [:]),
+      originalURL: try XCTUnwrap(URL(string: uri)),
+      policy: SourceRequestPolicy(sourceURI: uri, headers: [:], trustedOrigins: []), client: client
+    )
+    transfer.contentLength = 3
+    transfer.staging = staging
+
+    cache.evictAll {}
+    loaderQueue.sync { loader.adoptStaging(transfer) }
+    cache.waitForPendingWorkForTesting()
+    loaderQueue.sync {
+      XCTAssertNil(transfer.staging)
+      XCTAssertNil(transfer.cached)
+      XCTAssertTrue(transfer.stagingDeclined)
+      XCTAssertFalse(transfer.closed)
+      if #available(iOS 13.4, *) {
+        XCTAssertThrowsError(try staging.readHandle.read(upToCount: 1))
+      }
+    }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: reservation.url.path))
+  }
+
   func testErrorPageValidatorDoesNotTurnOptionalHTTPFailureIntoRepresentationChange() throws {
     let uri = "https://example.invalid/fill-response.mp4"
     let prepared = try XCTUnwrap(loader.prepareURL(for: uri, headers: [:]))
@@ -2740,6 +2794,25 @@ final class MediaDiskCacheClientTests: XCTestCase {
     cache.release(client)
     XCTAssertEqual(storage().1, 0, "releasing a lease discards its staging")
     XCTAssertFalse(FileManager.default.fileExists(atPath: second.url.path))
+  }
+
+  func testRejectedReservationDoesNotEvictOfflineEntries() throws {
+    let client = cache.register(enabled: true, maxBytes: 100)
+    defer { cache.release(client) }
+    let pinned = try XCTUnwrap(try stage(client, identity: "pinned", bytes: 50))
+    defer { cache.unpin(pinned) }
+    let offline = try XCTUnwrap(try stage(client, identity: "offline", bytes: 30))
+    cache.unpin(offline)
+    let inProgress = try XCTUnwrap(cache.reserve(bytes: 10, identity: "staging", client: client))
+    defer { cache.cancel(inProgress) }
+
+    XCTAssertNil(cache.reserve(bytes: 50, identity: "too-large", client: client))
+    XCTAssertNotNil(cache.cachedFile(forIdentity: "offline", client: client))
+    XCTAssertEqual(storage().0, 80)
+
+    XCTAssertNotNil(cache.reserve(bytes: 40, identity: "fits-after-eviction", client: client))
+    XCTAssertNil(cache.cachedFile(forIdentity: "offline", client: client))
+    XCTAssertEqual(storage().0, 50)
   }
 
   func testEvictionDuringTransferPreventsLateAdoption() throws {

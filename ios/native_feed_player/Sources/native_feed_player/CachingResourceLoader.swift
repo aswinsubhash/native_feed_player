@@ -1060,7 +1060,7 @@ extension CachingResourceLoader {
 
   /// Adopts a fully covered staging file. Reads continue from the open
   /// handle; the adopted entry stays pinned until the transfer closes.
-  private func adoptStaging(_ transfer: Transfer) {
+  func adoptStaging(_ transfer: Transfer) {
     guard let staging = transfer.staging, !staging.adopting else {
       return
     }
@@ -1069,19 +1069,22 @@ extension CachingResourceLoader {
     budget.releaseMemory(transfer.buffer.removeAll())
     let cache = self.cache
     cache.adopt(staging.reservation, contentType: transfer.contentType) { [weak self] pin in
-      guard let pin else {
-        return
-      }
       guard let self else {
-        cache.unpin(pin)
+        if let pin { cache.unpin(pin) }
         return
       }
       self.queue.async {
-        if transfer.closed || transfer.staging !== staging {
-          cache.unpin(pin)
-        } else {
-          transfer.staging = nil
+        guard !transfer.closed, transfer.staging === staging else {
+          if let pin { cache.unpin(pin) }
+          return
+        }
+        transfer.staging = nil
+        if let pin {
           transfer.cached = (pin, staging.readHandle)
+        } else {
+          try? staging.readHandle.closeCompat()
+          transfer.stagingDeclined = true
+          self.pump(transfer)
         }
       }
     }
