@@ -2211,7 +2211,7 @@ final class CacheRegressionTests: XCTestCase {
     cache.evictAll {}
     loaderQueue.sync { loader.adoptStaging(transfer) }
     cache.waitForPendingWorkForTesting()
-    loaderQueue.sync {
+    try loaderQueue.sync {
       XCTAssertNil(transfer.staging)
       XCTAssertNil(transfer.cached)
       XCTAssertTrue(transfer.stagingDeclined)
