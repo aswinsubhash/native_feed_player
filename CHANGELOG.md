@@ -1,3 +1,10 @@
+## Unreleased
+
+- Share one iOS audio session across Flutter engines: closing one feed no longer silences another, and the remaining feeds' mixing policy is restored.
+- Keep iOS feeds without audible controllers from taking exclusive audio focus.
+- Keep cached iOS videos when a new cache reservation cannot fit.
+- Close iOS staging files when another engine evicts the entry during download.
+
 ## 0.1.0-beta.1
 
 First public beta for Android and iOS. The API may change before 1.0.
@@ -40,7 +47,7 @@ First public beta for Android and iOS. The API may change before 1.0.
 - Retain completed downloads on ordinary iOS request cancellation while preserving explicit cache eviction semantics.
 - Deactivate plugin-owned iOS audio sessions and accumulate dropped-frame metrics across looping items.
 - Render both output modes in integration benchmarks, count first frames once per controller, and reject incomplete benchmark data.
-- Add `FeedSource.trustedHeaderOrigins`: source headers now reach only the source origin and explicitly trusted HTTPS origins, on every HLS child request and redirect hop (Android via Media3 OkHttp, iOS via the resource loader). Authenticated cache entries filled under the earlier unrestricted policy are not reused.
+- Add `FeedSource.trustedHeaderOrigins`: source headers now reach only the source origin and explicitly trusted HTTPS origins, on every redirect hop (Android via Media3 OkHttp, including HLS child requests; iOS via the resource loader, progressive media only). Authenticated cache entries filled under the earlier unrestricted policy are not reused.
 - Stream iOS progressive media in bounded, validated byte ranges with process-wide memory and transfer limits; stage files on disk only under a whole-file cache reservation, so media larger than the cache budget plays without unbounded temporary storage.
 - Apply each iOS session's cache policy independently of other engines sharing the disk cache.
 - Update the iOS audio-session category when individual controllers are muted or unmuted, preserving the requested focus policy.

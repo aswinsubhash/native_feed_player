@@ -896,7 +896,8 @@ final class AVPlayerManagerSessionTests: XCTestCase {
       onReleased: { _, _ in },
       onPosition: { _ in },
       onMetrics: { _ in },
-      onVideoSize: { _ in }
+      onVideoSize: { _ in },
+      audioSession: SharedAudioSession { _, _ in }
     )
 
     manager.initialize(config: config(manageAudioSession: true, muted: false))
@@ -918,7 +919,8 @@ final class AVPlayerManagerSessionTests: XCTestCase {
       onReleased: { _, _ in },
       onPosition: { _ in },
       onMetrics: { _ in },
-      onVideoSize: { _ in }
+      onVideoSize: { _ in },
+      audioSession: SharedAudioSession { _, _ in }
     )
 
     manager.initialize(config: config(manageAudioSession: true, muted: true))
