@@ -155,7 +155,7 @@ internal class ExoPlayerManagerPreloadResilienceTest {
     @Test
     fun disabledCachePolicy_preloadsWithoutTheSharedDiskCache() {
         val context = ApplicationProvider.getApplicationContext<Application>()
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
         try {
             val cached = FeedPreloadManager(context, cacheEnabled = true)
             val uncached = FeedPreloadManager(context, cacheEnabled = false)
@@ -283,14 +283,16 @@ internal class ExoPlayerManagerPreloadResilienceTest {
             TargetPreloadStatusControl<Int, DefaultPreloadManager.PreloadStatus>
         val comparator = BasePreloadManager::class.java.getDeclaredField("rankingDataComparator")
             .apply { isAccessible = true }.get(delegate) as Comparator<Int>
-        val registeredRanks = FeedPreloadManager::class.java.getDeclaredField("registeredRanks")
-            .apply { isAccessible = true }.get(manager) as Map<Int, Int>
+        val rankings = FeedPreloadManager::class.java.getDeclaredField("rankings")
+            .apply { isAccessible = true }.get(manager) as Map<Int, *>
         val tokens = window.associateWith { source ->
             val holder = holders.getValue(source.requestIdentity)
             holder.javaClass.getField("rankingData").apply { isAccessible = true }.get(holder) as Int
         }
         for ((source, token) in tokens) {
-            assertEquals(source.rank, registeredRanks[token])
+            val ranking = assertNotNull(rankings[token])
+            assertEquals(source.rank, ranking.javaClass.getDeclaredField("rank").apply { isAccessible = true }.get(ranking))
+            assertEquals(window.indexOf(source), ranking.javaClass.getDeclaredField("order").apply { isAccessible = true }.get(ranking))
             val expected = when (abs(source.rank - visibleRank)) {
                 0 -> DefaultPreloadManager.PreloadStatus.PRELOAD_STATUS_NOT_PRELOADED
                 1 -> DefaultPreloadManager.PreloadStatus.specifiedRangeLoaded(3_000L)
@@ -299,7 +301,7 @@ internal class ExoPlayerManagerPreloadResilienceTest {
             assertEquals(expected, control.getTargetPreloadStatus(token))
             for ((other, otherToken) in tokens) {
                 assertEquals(
-                    abs(source.rank - visibleRank).compareTo(abs(other.rank - visibleRank)),
+                    window.indexOf(source).compareTo(window.indexOf(other)),
                     comparator.compare(token, otherToken)
                 )
             }

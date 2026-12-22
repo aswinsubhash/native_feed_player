@@ -37,13 +37,14 @@ internal class FeedSourceRegistry {
     val size: Int get() = sourcesById.size
 
     fun replaceAll(sources: List<RegisteredSource>) {
+        val previousVisibleId = visibleSourceId
         sourcesById.clear()
         sourceIdsByRank.clear()
         insertionOrder.clear()
         nextInsertionOrder = 0L
-        direction = ScrollDirection.UNKNOWN
         append(sources)
-        if (visibleSourceId !in sourcesById.keys) {
+        if (previousVisibleId == null || previousVisibleId !in sourcesById.keys) {
+            direction = ScrollDirection.UNKNOWN
             visibleSourceId = lowestRankedId()
         }
     }
@@ -119,8 +120,7 @@ internal class FeedSourceRegistry {
     fun preloadWindow(ahead: Int, behind: Int, scale: Double = 1.0): List<RegisteredSource> {
         val visibleRank = visibleRank() ?: return emptyList()
 
-        val forwardBudget = if (direction == ScrollDirection.BACKWARD) behind else ahead
-        val backwardBudget = if (direction == ScrollDirection.BACKWARD) ahead else behind
+        val (forwardBudget, backwardBudget) = windowBudgets(ahead, behind)
         val scaledForward = scaleBudget(forwardBudget, scale)
         val scaledBackward = scaleBudget(backwardBudget, scale)
 
@@ -133,11 +133,15 @@ internal class FeedSourceRegistry {
             .mapNotNull { sourcesById[it] }
             .sortedWith(compareBy<RegisteredSource>(
                 { abs(it.rank.toLong() - visibleRank) },
+                { if (direction == ScrollDirection.BACKWARD) it.rank.toLong() else -it.rank.toLong() },
                 { insertionOrder.getValue(it.id) }
             ))
             .filter { source -> seenIdentities.add(source.requestIdentity) }
             .toList()
     }
+
+    fun windowBudgets(ahead: Int, behind: Int): Pair<Int, Int> =
+        if (direction == ScrollDirection.BACKWARD) behind to ahead else ahead to behind
 
     /** Scales a preload budget without excluding the visible source. */
     private fun scaleBudget(budget: Int, scale: Double): Int {

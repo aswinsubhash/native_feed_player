@@ -1,6 +1,8 @@
 package io.github.aswinsubhash.native_feed_player
 
 import android.app.Application
+import io.flutter.embedding.engine.plugins.FlutterPlugin
+import io.flutter.plugin.common.BinaryMessenger
 import androidx.test.core.app.ApplicationProvider
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.cache.CacheDataSource
@@ -9,6 +11,7 @@ import androidx.media3.datasource.cache.SimpleCache
 import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mockito.Mockito
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.IOException
@@ -44,7 +47,6 @@ internal class MediaCacheTest {
     fun configure_withDirectExecutor_opensCacheSynchronously() {
         MediaCache.configure(
             context = context,
-            enabled = true,
             maxBytes = 1024L * 1024,
             executor = Runnable::run
         )
@@ -53,16 +55,6 @@ internal class MediaCacheTest {
         assertNotNull(MediaCache.activeCache())
         assertTrue(MediaCache.isEnabled())
         assertTrue(MediaCache.usageBytes() >= 0L)
-    }
-
-    @Test
-    fun configure_disabled_tearsDown() {
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
-        MediaCache.configure(context, false, 0, Runnable::run)
-
-        assertFalse(MediaCache.isEnabled())
-        assertNull(MediaCache.activeCache())
-        assertFalse(MediaCache.isReady)
     }
 
     @Test
@@ -75,7 +67,7 @@ internal class MediaCacheTest {
     fun retainRelease_tearsDownOnlyAtZeroReferences() {
         MediaCache.retain()
         MediaCache.retain()
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
         val first = assertNotNull(MediaCache.activeCache())
 
         // One engine detaches; the other still plays through the cache.
@@ -93,42 +85,19 @@ internal class MediaCacheTest {
     fun configure_whileAnotherEngineHoldsTheCache_keepsTheLiveInstance() {
         MediaCache.retain()
         MediaCache.retain()
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
         val live = assertNotNull(MediaCache.activeCache())
 
         // A second engine configuring a different budget must not release the
         // cache under the first engine.
-        MediaCache.configure(context, true, 2048L * 1024, Runnable::run)
+        MediaCache.configure(context, 2048L * 1024, Runnable::run)
 
         assertEquals(live, MediaCache.activeCache())
         assertTrue(MediaCache.isEnabled())
     }
 
     @Test
-    fun disablingInOneEngine_keepsTheCacheLiveForAnotherEngine() {
-        MediaCache.retain()
-        MediaCache.retain()
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
-        val live = assertNotNull(MediaCache.activeCache())
-
-        MediaCache.configure(context, false, 0, Runnable::run)
-
-        assertEquals(live, MediaCache.activeCache())
-        assertTrue(MediaCache.isEnabled())
-        cacheBytes(CacheIdentity.cacheKey(source(), source().uri), byteArrayOf(1, 2))
-        assertTrue(MediaCache.usageBytes() > 0, "the surviving cache is still writable")
-
-        MediaCache.release()
-        assertEquals(live, MediaCache.activeCache())
-        MediaCache.release()
-        assertNull(MediaCache.activeCache())
-        // The directory lock was released: a fresh cache opens.
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
-        assertNotNull(MediaCache.activeCache())
-    }
-
-    @Test
-    fun disablingOrRepeatingTheBudgetWhileAnotherEngineOpens_keepsTheOpeningAttempt() {
+    fun repeatingTheBudgetWhileAnotherEngineOpens_keepsTheOpeningAttempt() {
         val executor = Executors.newSingleThreadExecutor()
         val releaseGate = CountDownLatch(1)
         var builtCount = 0
@@ -139,10 +108,9 @@ internal class MediaCacheTest {
         try {
             MediaCache.retain()
             MediaCache.retain()
-            MediaCache.configure(context, true, 1024L * 1024, executor)
-            MediaCache.configure(context, false, 0, executor)
-            MediaCache.configure(context, true, 1024L * 1024, executor)
-            MediaCache.configure(context, true, 2048L * 1024, executor)
+            MediaCache.configure(context, 1024L * 1024, executor)
+            MediaCache.configure(context, 1024L * 1024, executor)
+            MediaCache.configure(context, 2048L * 1024, executor)
             releaseGate.countDown()
 
             assertNotNull(MediaCache.awaitCache(timeoutMs = 10_000))
@@ -157,14 +125,13 @@ internal class MediaCacheTest {
     @Test
     fun disabledDataSource_neverReadsTheSharedCache_inEitherInitializationOrder() {
         MediaCache.retain()
-        MediaCache.retain()
         val source = source()
         val expected = byteArrayOf(5, 6, 7, 8)
         val spec = DataSpec.Builder().setUri(source.uri).setLength(4).build()
-        // Engine A disables first; engine B then opens the shared cache.
-        MediaCache.configure(context, false, 0, Runnable::run)
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
+        val before = MediaCache.createDataSourceFactory(source, cacheEnabled = false).createDataSource()
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
         cacheBytes(CacheIdentity.cacheKey(source, source.uri), expected)
+        val after = MediaCache.createDataSourceFactory(source, cacheEnabled = false).createDataSource()
 
         val cached = MediaCache.createDataSourceFactory(source, cacheEnabled = true).createDataSource()
         try {
@@ -179,11 +146,7 @@ internal class MediaCacheTest {
             cached.close()
         }
 
-        for (disabledAfterOpen in listOf(false, true)) {
-            if (disabledAfterOpen) {
-                MediaCache.configure(context, false, 0, Runnable::run)
-            }
-            val bypass = MediaCache.createDataSourceFactory(source, cacheEnabled = false).createDataSource()
+        for (bypass in listOf(before, after)) {
             try {
                 // The bytes exist only in the cache; an uncached read must go
                 // to the (unreachable) network instead of returning them.
@@ -197,10 +160,10 @@ internal class MediaCacheTest {
 
     @Test
     fun configure_sameBudget_isIdempotent() {
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
         val live = assertNotNull(MediaCache.activeCache())
 
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
 
         assertEquals(live, MediaCache.activeCache())
     }
@@ -263,6 +226,153 @@ internal class MediaCacheTest {
     }
 
     @Test
+    fun coldEvictionRemovesSelectedAndAllPersistedResources() {
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
+        val first = source()
+        val second = first.copy(id = "other", cacheKey = "other")
+        val firstKey = CacheIdentity.cacheKey(first, first.uri)
+        val secondKey = CacheIdentity.cacheKey(second, second.uri)
+        cacheBytes(firstKey, byteArrayOf(1, 2, 3))
+        cacheBytes(secondKey, byteArrayOf(4, 5, 6))
+        MediaCache.teardown()
+
+        MediaCache.evictCachedMedia(context, emptySet())
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
+        assertEquals(3L, MediaCache.cachedBytes(first.cacheIdentity))
+        assertEquals(3L, MediaCache.cachedBytes(second.cacheIdentity))
+        MediaCache.teardown()
+        MediaCache.evictCachedMedia(context, setOf(first.cacheIdentity))
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
+        assertEquals(0L, MediaCache.cachedBytes(first.cacheIdentity))
+        assertEquals(3L, MediaCache.cachedBytes(second.cacheIdentity))
+        MediaCache.teardown()
+
+        MediaCache.evictCachedMedia(context, null)
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
+        assertEquals(0L, MediaCache.usageBytes())
+    }
+
+    @Test
+    fun failedInternalCacheInitializationIsNotPublishedAndCanRetry() {
+        val impossible = java.io.File.createTempFile("unavailable", "cache", context.cacheDir)
+        val invalid = java.io.File(impossible, "child")
+        MediaCache.cacheFactory = { _, evictor, provider -> SimpleCache(invalid, evictor, provider) }
+        MediaCache.configure(context, 1048576L, Runnable::run)
+        assertFalse(MediaCache.isReady)
+        assertNull(MediaCache.awaitCache())
+        MediaCache.cacheFactory = null
+        MediaCache.configure(context, 1048576L, Runnable::run)
+        assertNotNull(MediaCache.activeCache()).checkInitialization()
+    }
+
+    @Test
+    fun staleFailedCacheInitializationReleasesItsDirectoryLock() {
+        val parent = java.io.File.createTempFile("unavailable", "cache", context.cacheDir)
+        val invalid = java.io.File(parent, "child")
+        val opened = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val worker = Executors.newSingleThreadExecutor()
+        MediaCache.cacheFactory = { _, evictor, provider ->
+            SimpleCache(invalid, evictor, provider).also {
+                opened.countDown()
+                resume.await()
+            }
+        }
+        MediaCache.retain()
+        try {
+            MediaCache.configure(context, 1048576L, worker)
+            assertTrue(opened.await(10, TimeUnit.SECONDS))
+            MediaCache.release()
+            resume.countDown()
+            worker.shutdown()
+            assertTrue(worker.awaitTermination(10, TimeUnit.SECONDS))
+            assertFalse(SimpleCache.isCacheFolderLocked(invalid))
+        } finally {
+            resume.countDown()
+            worker.shutdown()
+            worker.awaitTermination(10, TimeUnit.SECONDS)
+            MediaCache.cacheFactory = null
+            MediaCache.release()
+        }
+    }
+
+    @Test
+    fun queuedClearDoesNotRunAfterEngineDetaches() {
+        val plugin = NativeFeedPlayerPlugin()
+        val binding = Mockito.mock(FlutterPlugin.FlutterPluginBinding::class.java)
+        Mockito.`when`(binding.binaryMessenger).thenReturn(Mockito.mock(BinaryMessenger::class.java))
+        val manager = ExoPlayerManager(context, { _, _, _ -> }, { _, _ -> }, {}, {}, {})
+        val worker = Executors.newSingleThreadExecutor()
+        fun inject(name: String, value: Any) {
+            NativeFeedPlayerPlugin::class.java.getDeclaredField(name).apply { isAccessible = true }.set(plugin, value)
+        }
+        inject("appContext", context)
+        inject("cacheExecutor", worker)
+        inject("exoPlayerManager", manager)
+        val gate = CountDownLatch(1)
+        worker.execute { gate.await() }
+        try {
+            var failure: Throwable? = null
+            plugin.clearMediaCache { failure = it.exceptionOrNull() }
+            plugin.onDetachedFromEngine(binding)
+            assertEquals("engine_detached", (failure as FlutterError).code)
+            MediaCache.retain()
+            MediaCache.configure(context, 1024L * 1024, Runnable::run)
+            cacheBytes(CacheIdentity.cacheKey(source(), source().uri), byteArrayOf(1, 2, 3))
+            assertEquals(3L, MediaCache.usageBytes())
+            gate.countDown()
+            assertTrue(worker.awaitTermination(10, TimeUnit.SECONDS))
+            assertEquals(3L, MediaCache.usageBytes())
+        } finally {
+            gate.countDown()
+            worker.shutdown()
+            worker.awaitTermination(10, TimeUnit.SECONDS)
+            MediaCache.release()
+        }
+    }
+
+    @Test
+    fun cacheOpeningWaitsForStaleEngineToReleaseDirectory() {
+        val first = Executors.newSingleThreadExecutor()
+        val second = Executors.newSingleThreadExecutor()
+        val opened = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val started = CountDownLatch(1)
+        MediaCache.cacheFactory = { dir, evictor, provider ->
+            SimpleCache(dir, evictor, provider).also {
+                opened.countDown()
+                resume.await()
+            }
+        }
+        try {
+            MediaCache.retain()
+            MediaCache.configure(context, 1024L * 1024, first)
+            assertTrue(opened.await(10, TimeUnit.SECONDS))
+            MediaCache.release()
+            MediaCache.cacheFactory = null
+            MediaCache.retain()
+            MediaCache.configure(context, 1024L * 1024) { task ->
+                second.execute { started.countDown(); task.run() }
+            }
+            assertTrue(started.await(10, TimeUnit.SECONDS))
+            assertNull(MediaCache.awaitCache(100))
+            resume.countDown()
+            assertNotNull(MediaCache.awaitCache(10_000))
+            assertNotNull(MediaCache.activeCache())
+            cacheBytes(CacheIdentity.cacheKey(source(), source().uri), byteArrayOf(1))
+            assertEquals(1L, MediaCache.usageBytes())
+        } finally {
+            resume.countDown()
+            first.shutdown()
+            second.shutdown()
+            first.awaitTermination(10, TimeUnit.SECONDS)
+            second.awaitTermination(10, TimeUnit.SECONDS)
+            MediaCache.cacheFactory = null
+            MediaCache.release()
+        }
+    }
+
+    @Test
     fun progressiveTopLevelCacheKey_reusesSignedUrlsAndPartitionsCredentials() {
         for (kind in listOf(FeedMediaKindMessage.PROGRESSIVE, FeedMediaKindMessage.AUTO)) {
             val original = source(kind)
@@ -305,7 +415,7 @@ internal class MediaCacheTest {
 
     @Test
     fun dataSource_readsPreviouslyCachedProgressiveBytesAfterSignedUriRotation() {
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
         val original = source()
         val rotated = original.copy(uri = "https://cdn.test/video.mp4?sig=current")
         val expected = byteArrayOf(1, 2, 3, 4)
@@ -328,7 +438,7 @@ internal class MediaCacheTest {
 
     @Test
     fun cacheStatus_hlsKnownResourcesDoNotImplyWholeMediaCompleteness_andSnapshotIsStable() {
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
         val manager = ExoPlayerManager(context, { _, _, _ -> }, { _, _ -> }, { _ -> }, { _ -> }, { _ -> })
         val hls = source(FeedMediaKindMessage.HLS).copy(uri = "https://cdn.test/media")
         cacheBytes(CacheIdentity.cacheKey(hls, hls.uri), byteArrayOf(1, 2, 3, 4))
@@ -355,7 +465,7 @@ internal class MediaCacheTest {
 
     @Test
     fun cacheStatus_legacyProgressiveEntriesAreNotPlaybackHits_orCompletenessEvidence() {
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
         val source = source()
         val legacyKey = CacheIdentity.cacheKey(source.cacheIdentity, source.uri)
         val unversionedKey = "${source.cacheIdentity}/progressive"
@@ -365,7 +475,7 @@ internal class MediaCacheTest {
         cacheBytes(unversionedKey, byteArrayOf(8, 8, 8, 8))
         cacheBytes(CacheIdentity.cacheKey(source.cacheIdentity, "old-partial"), byteArrayOf(7), contentLength = 100)
         MediaCache.teardown()
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
         val cache = assertNotNull(MediaCache.activeCache())
         val manager = ExoPlayerManager(context, { _, _, _ -> }, { _, _ -> }, { _ -> }, { _ -> }, { _ -> })
         fun offlineRead(): ByteArray {
@@ -414,7 +524,7 @@ internal class MediaCacheTest {
 
     @Test
     fun cacheStatus_progressiveRequiresKnownLengthAndExactCoverage_notByteSum() {
-        MediaCache.configure(context, true, 1024L * 1024, Runnable::run)
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
         val manager = ExoPlayerManager(context, { _, _, _ -> }, { _, _ -> }, { _ -> }, { _ -> }, { _ -> })
         try {
             for (stableKey in listOf("coverage", null)) {
@@ -452,7 +562,7 @@ internal class MediaCacheTest {
             cache
         }
         try {
-            MediaCache.configure(context, true, 1024L * 1024, executor)
+            MediaCache.configure(context, 1024L * 1024, executor)
             assertTrue(cacheBuilt.await(5, TimeUnit.SECONDS))
 
             // Teardown races the in-flight configure and bumps the generation.
@@ -464,7 +574,7 @@ internal class MediaCacheTest {
             assertNull(MediaCache.activeCache())
 
             // The directory lock must be free: a fresh configure succeeds.
-            MediaCache.configure(context, true, 1024L * 1024, executor)
+            MediaCache.configure(context, 1024L * 1024, executor)
             assertNotNull(MediaCache.awaitCache(timeoutMs = 10_000))
             assertNotNull(MediaCache.activeCache())
             assertTrue(builtCount >= 2)
@@ -482,7 +592,7 @@ internal class MediaCacheTest {
             SimpleCache(dir, evictor, provider).also { releaseGate.await() }
         }
         try {
-            MediaCache.configure(context, true, 1024L * 1024, executor)
+            MediaCache.configure(context, 1024L * 1024, executor)
 
             val awaiterResult = AtomicReference<Any?>(UNRESOLVED)
             val awaiter = Thread {

@@ -48,7 +48,7 @@ final class FeedSourceRegistryTests: XCTestCase {
 
     let ids = registry.preloadWindow(ahead: 2, behind: 1).map(\.id)
 
-    XCTAssertEqual(ids, ["s5", "s4", "s6", "s7"])
+    XCTAssertEqual(ids, ["s5", "s6", "s4", "s7"])
   }
 
   func testWindowClampsAtFeedBounds() {
@@ -85,6 +85,39 @@ final class FeedSourceRegistryTests: XCTestCase {
     let ids = registry.preloadWindow(ahead: 2, behind: 1).map(\.id)
 
     XCTAssertEqual(ids, ["s4", "s3", "s5", "s2"])
+  }
+
+  func testSingleNeighbourFollowsDirection() {
+    let registry = self.registry(count: 7)
+    registry.setVisible("s3")
+    XCTAssertEqual(Array(registry.preloadWindow(ahead: 2, behind: 2).map(\.id).prefix(2)), ["s3", "s4"])
+    registry.setVisible("s4")
+    registry.setVisible("s3")
+    XCTAssertEqual(Array(registry.preloadWindow(ahead: 2, behind: 2).map(\.id).prefix(2)), ["s3", "s2"])
+  }
+
+  func testLargeWindowMatchesIndependentDirectionalOrdering() {
+    let registry = FeedSourceRegistry()
+    let sources = (0..<2_000).map { source("s\($0)", rank: ($0 * 137) % 2000) }
+    registry.replaceAll(sources)
+    for index in stride(from: 0, to: 2000, by: 137) {
+      registry.setVisible("s\(index)")
+      guard let rank = registry.visibleRank() else { return XCTFail("missing visible rank") }
+      let backward = registry.direction == .backward
+      let expected = sources.enumerated().filter {
+        let delta = $0.element.rank - rank
+        return delta >= -(backward ? 5 : 2) && delta <= (backward ? 2 : 5)
+      }.sorted { lhs, rhs in
+        let left = abs(lhs.element.rank - rank)
+        let right = abs(rhs.element.rank - rank)
+        if left != right { return left < right }
+        if lhs.element.rank != rhs.element.rank {
+          return backward ? lhs.element.rank < rhs.element.rank : lhs.element.rank > rhs.element.rank
+        }
+        return lhs.offset < rhs.offset
+      }.map { $0.element.id }
+      XCTAssertEqual(registry.preloadWindow(ahead: 5, behind: 2).map(\.id), expected)
+    }
   }
 
   func testWindowCollapsesDuplicateUris() {
@@ -605,6 +638,23 @@ final class AdaptivePreloadPolicyTests: XCTestCase {
     XCTAssertFalse(policy.notePlaybackProgress(at: 20_000))
     XCTAssertEqual(policy.scale, AdaptivePreloadPolicy.minimumScale)
   }
+
+  func testSparseRebuffersNeverDegrade() {
+    var policy = AdaptivePreloadPolicy()
+    XCTAssertFalse(policy.noteRebuffer(at: 0))
+    XCTAssertFalse(policy.noteRebuffer(at: 31_000))
+    XCTAssertFalse(policy.noteRebuffer(at: 62_000))
+    XCTAssertEqual(policy.scale, 1)
+  }
+
+  func testRecoveryExcludesInterruptedPlayback() {
+    var policy = AdaptivePreloadPolicy()
+    _ = policy.noteMemoryPressure(at: 0)
+    XCTAssertFalse(policy.notePlaybackProgress(at: 1))
+    policy.interruptPlayback()
+    XCTAssertFalse(policy.notePlaybackProgress(at: 100_000))
+    XCTAssertTrue(policy.notePlaybackProgress(at: 100_000 + AdaptivePreloadPolicy.stableRecoveryIntervalMs))
+  }
 }
 
 final class PlatformViewRegistryTests: XCTestCase {
@@ -695,6 +745,30 @@ final class AVPlayerManagerSessionTests: XCTestCase {
     )
   }
 
+  func testReverseWindowRetainsBackwardNeighbourAndEvictsForwardNeighbour() throws {
+    let manager = AVPlayerManager(
+      onState: { _, _, _ in }, onReleased: { _, _ in },
+      onPosition: { _ in }, onMetrics: { _ in }, onVideoSize: { _ in }
+    )
+    var configuration = config()
+    configuration.preloadAhead = 2
+    configuration.preloadBehind = 0
+    manager.initialize(config: configuration)
+    let sources = (0...6).map {
+      RegisteredSource(id: "s\($0)", uri: "file:///dev/null/\($0).mp4", rank: $0, kind: .auto, headers: [:])
+    }
+    try manager.setSources(sources)
+    manager.setVisibleSource("s5")
+    try manager.createController(controllerId: 1, sourceId: "s3", autoPlay: false, looping: false)
+    try manager.createController(controllerId: 2, sourceId: "s5", autoPlay: false, looping: false)
+    manager.setVisibleSource("s4")
+    XCTAssertNotNil(manager.player(for: 1))
+    XCTAssertNil(manager.player(for: 2))
+    try manager.setSources(Array(sources.dropLast()))
+    XCTAssertNotNil(manager.player(for: 1))
+    manager.disposeAll()
+  }
+
   func testInitializeReplacesPreviousSession() throws {
     var released: [(Int, ReleaseReasonMessage)] = []
     let manager = AVPlayerManager(
@@ -719,6 +793,72 @@ final class AVPlayerManagerSessionTests: XCTestCase {
     XCTAssertEqual(released.count, 1)
     XCTAssertEqual(released.first?.0, 1)
     XCTAssertEqual(released.first?.1, .disposed)
+  }
+
+  func testExplicitDisposalAndEngineDetachHaveDistinctReasons() throws {
+    var released: [ReleaseReasonMessage] = []
+    let manager = AVPlayerManager(
+      onState: { _, _, _ in }, onReleased: { _, reason in released.append(reason) },
+      onPosition: { _ in }, onMetrics: { _ in }, onVideoSize: { _ in }
+    )
+    let sources = [RegisteredSource(id: "a", uri: "file:///dev/null/a.mp4", rank: 0, kind: .auto, headers: [:])]
+    manager.initialize(config: config())
+    try manager.setSources(sources)
+    try manager.createController(controllerId: 1, sourceId: "a", autoPlay: false, looping: false)
+    manager.disposeAll(reason: .disposed)
+    manager.initialize(config: config())
+    try manager.setSources(sources)
+    try manager.createController(controllerId: 2, sourceId: "a", autoPlay: false, looping: false)
+    manager.disposeAll()
+    XCTAssertEqual(released, [.disposed, .engineDetached])
+  }
+
+  func testCriticalMemoryPressureDrainsNewlyEvictedPlayers() throws {
+    let manager = AVPlayerManager(
+      onState: { _, _, _ in }, onReleased: { _, _ in },
+      onPosition: { _ in }, onMetrics: { _ in }, onVideoSize: { _ in }
+    )
+    manager.initialize(config: config())
+    try manager.setSources([
+      RegisteredSource(id: "visible", uri: "file:///dev/null/a.mp4", rank: 0, kind: .auto, headers: [:]),
+      RegisteredSource(id: "next", uri: "file:///dev/null/b.mp4", rank: 1, kind: .auto, headers: [:]),
+    ])
+    manager.setVisibleSource("visible")
+    try manager.createController(controllerId: 1, sourceId: "visible", autoPlay: false, looping: false)
+    try manager.createController(controllerId: 2, sourceId: "next", autoPlay: false, looping: false)
+    let offscreen = try XCTUnwrap(manager.player(for: 2))
+    manager.onMemoryWarning()
+    XCTAssertNotNil(manager.player(for: 1))
+    XCTAssertNil(manager.player(for: 2))
+    try manager.createController(controllerId: 3, sourceId: "next", autoPlay: false, looping: false)
+    XCTAssertFalse(manager.player(for: 3) === offscreen)
+    manager.disposeAll()
+  }
+
+  func testPreloadSlotsReplaceLowerPriorityPreparedItems() throws {
+    let manager = AVPlayerManager(
+      onState: { _, _, _ in }, onReleased: { _, _ in },
+      onPosition: { _ in }, onMetrics: { _ in }, onVideoSize: { _ in }
+    )
+    var configuration = config()
+    configuration.maxConcurrentPreloads = 1
+    manager.initialize(config: configuration)
+    try manager.setSources((0..<5).map {
+      RegisteredSource(id: "s\($0)", uri: "file:///dev/null/\($0).mp4", rank: $0, kind: .auto, headers: [:])
+    })
+    manager.setVisibleSource("s2")
+    try manager.createController(controllerId: 1, sourceId: "s2", autoPlay: false, looping: false)
+    let first = expectation(description: "first preload")
+    DispatchQueue.main.async { first.fulfill() }
+    wait(for: [first], timeout: 2)
+    XCTAssertEqual(manager.preparedSourceIdsForTesting, ["s3"])
+    manager.setVisibleSource("s1")
+    try manager.createController(controllerId: 2, sourceId: "s1", autoPlay: false, looping: false)
+    let second = expectation(description: "replacement preload")
+    DispatchQueue.main.async { second.fulfill() }
+    wait(for: [second], timeout: 2)
+    XCTAssertEqual(manager.preparedSourceIdsForTesting, ["s0"])
+    manager.disposeAll()
   }
 
   func testManageAudioSessionFalseLeavesTheHostSessionUntouched() throws {
@@ -1957,6 +2097,154 @@ final class CacheRegressionTests: XCTestCase {
     wait(for: [ready], timeout: 2)
   }
 
+  func testOptionalFillFailuresPreserveStagingButDemandFailuresAreFatal() throws {
+    let uri = "https://example.invalid/fill.mp4"
+    let prepared = try XCTUnwrap(loader.prepareURL(for: uri, headers: [:]))
+    let identity = try XCTUnwrap(CachingResourceLoader.identity(from: prepared))
+    let url = try XCTUnwrap(URL(string: uri))
+    let client = cache.register(enabled: true, maxBytes: 16 * 1024 * 1024)
+    let reservation = try XCTUnwrap(cache.reserve(bytes: 10, identity: identity, client: client))
+    try Data([1, 2, 3]).write(to: reservation.url)
+    let staging = CachingResourceLoader.Staging(
+      reservation: reservation,
+      writeHandle: try FileHandle(forWritingTo: reservation.url),
+      readHandle: try FileHandle(forReadingFrom: reservation.url)
+    )
+    staging.coverage.insert(0..<3)
+    let transfer = CachingResourceLoader.Transfer(
+      identity: identity, requestIdentity: identity + MediaCacheIdentity.make(uri: uri, headers: [:]),
+      originalURL: url, policy: SourceRequestPolicy(sourceURI: uri, headers: [:], trustedOrigins: []),
+      client: client
+    )
+    transfer.contentLength = 10
+    transfer.staging = staging
+    let fill = CachingResourceLoader.Fetch(
+      task: URLSession.shared.dataTask(with: url), start: 3, requestedEnd: 9, isFill: true
+    )
+    let demand = CachingResourceLoader.Fetch(
+      task: URLSession.shared.dataTask(with: url), start: 3, requestedEnd: 9, isFill: false
+    )
+    var failures: [NSError] = []
+    loader.onFailure = { _, error in failures.append(error as NSError) }
+    loaderQueue.sync {
+      XCTAssertTrue(loader.budget.acquireTransfer())
+      transfer.fetch = fill
+      loader.finishFailedFetch(fill, in: transfer, error: URLError(.timedOut))
+      XCTAssertTrue(transfer.fillSuppressed)
+      XCTAssertFalse(transfer.closed)
+      XCTAssertNil(transfer.fetch, "a suppressed fill must not restart")
+      XCTAssertTrue(transfer.staging === staging)
+      XCTAssertEqual(try? Data(contentsOf: reservation.url), Data([1, 2, 3]))
+      XCTAssertEqual(loader.budget.activeTransfers, 0)
+      XCTAssertTrue(failures.isEmpty)
+      loader.finishFailedFetch(demand, in: transfer, error: URLError(.timedOut))
+      XCTAssertTrue(transfer.closed)
+      XCTAssertEqual(failures.first?.code, NSURLErrorTimedOut)
+    }
+    cache.waitForPendingWorkForTesting()
+    XCTAssertFalse(FileManager.default.fileExists(atPath: reservation.url.path))
+    cache.release(client)
+    loader.releaseURL(prepared)
+  }
+
+  func testFillProtocolAndRepresentationErrorsRemainFatal() throws {
+    let uri = "https://example.invalid/fill-invalid.mp4"
+    let url = try XCTUnwrap(URL(string: uri))
+    for code in [CachingResourceLoader.ErrorCode.protocolViolation, .representationChanged] {
+      let transfer = CachingResourceLoader.Transfer(
+        identity: "identity", requestIdentity: "request", originalURL: url,
+        policy: SourceRequestPolicy(sourceURI: uri, headers: [:], trustedOrigins: []), client: nil
+      )
+      let fetch = CachingResourceLoader.Fetch(
+        task: URLSession.shared.dataTask(with: url), start: 0, requestedEnd: 9, isFill: true
+      )
+      var failure: NSError?
+      loader.onFailure = { _, error in failure = error as NSError }
+      loaderQueue.sync {
+        loader.finishFailedFetch(fetch, in: transfer, error: CachingResourceLoader.error(code, "invalid"))
+        XCTAssertTrue(transfer.closed)
+        XCTAssertFalse(transfer.fillSuppressed)
+        XCTAssertEqual(failure?.code, code.rawValue)
+      }
+    }
+  }
+
+  func testErrorPageValidatorDoesNotTurnOptionalHTTPFailureIntoRepresentationChange() throws {
+    let uri = "https://example.invalid/fill-response.mp4"
+    let prepared = try XCTUnwrap(loader.prepareURL(for: uri, headers: [:]))
+    let identity = try XCTUnwrap(CachingResourceLoader.identity(from: prepared))
+    let url = try XCTUnwrap(URL(string: uri))
+    let httpError = try XCTUnwrap(HTTPURLResponse(
+      url: url, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: ["ETag": "error-page"]
+    ))
+    let changed = try XCTUnwrap(HTTPURLResponse(
+      url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["ETag": "changed"]
+    ))
+    var failures: [NSError] = []
+    loader.onFailure = { _, error in failures.append(error as NSError) }
+    try loaderQueue.sync {
+      for (response, isFill) in [(httpError, true), (httpError, false), (changed, true)] {
+        let transfer = CachingResourceLoader.Transfer(
+          identity: identity, requestIdentity: identity + MediaCacheIdentity.make(uri: uri, headers: [:]),
+          originalURL: url, policy: SourceRequestPolicy(sourceURI: uri, headers: [:], trustedOrigins: []),
+          client: nil
+        )
+        transfer.validator = "movie"
+        let fetch = CachingResourceLoader.Fetch(
+          task: URLSession.shared.dataTask(with: url), start: 0, requestedEnd: 9, isFill: isFill
+        )
+        XCTAssertThrowsError(try loader.accept(response, for: fetch, in: transfer)) { error in
+          loader.finishFailedFetch(fetch, in: transfer, error: error)
+        }
+        if response.statusCode == 503 && isFill {
+          XCTAssertTrue(transfer.fillSuppressed)
+          XCTAssertFalse(transfer.closed)
+          XCTAssertTrue(failures.isEmpty)
+        } else {
+          XCTAssertTrue(transfer.closed)
+        }
+      }
+      XCTAssertEqual(failures.count, 2)
+      XCTAssertEqual(failures.last?.code, CachingResourceLoader.ErrorCode.representationChanged.rawValue)
+    }
+    loader.releaseURL(prepared)
+  }
+
+  func testOptionalHttpAndTruncatedFillFailuresAreSuppressed() throws {
+    let uri = "https://example.invalid/fill-short.mp4"
+    let prepared = try XCTUnwrap(loader.prepareURL(for: uri, headers: [:]))
+    let identity = try XCTUnwrap(CachingResourceLoader.identity(from: prepared))
+    let url = try XCTUnwrap(URL(string: uri))
+    let errors: [(Error, Bool)] = [
+      (URLError(.badServerResponse), false),
+      (CachingResourceLoader.error(.cacheIO, "truncated"), true),
+    ]
+    var failures: [NSError] = []
+    loader.onFailure = { _, error in failures.append(error as NSError) }
+    loaderQueue.sync {
+      for (error, truncated) in errors {
+        let transfer = CachingResourceLoader.Transfer(
+          identity: identity, requestIdentity: identity + MediaCacheIdentity.make(uri: uri, headers: [:]),
+          originalURL: url, policy: SourceRequestPolicy(sourceURI: uri, headers: [:], trustedOrigins: []),
+          client: nil
+        )
+        let fill = CachingResourceLoader.Fetch(
+          task: URLSession.shared.dataTask(with: url), start: 0, requestedEnd: 9, isFill: true
+        )
+        loader.finishFailedFetch(fill, in: transfer, error: error, truncated: truncated)
+        XCTAssertTrue(transfer.fillSuppressed)
+        XCTAssertFalse(transfer.closed)
+        let demand = CachingResourceLoader.Fetch(
+          task: URLSession.shared.dataTask(with: url), start: 0, requestedEnd: 9, isFill: false
+        )
+        loader.finishFailedFetch(demand, in: transfer, error: error, truncated: truncated)
+        XCTAssertTrue(transfer.closed)
+      }
+      XCTAssertEqual(failures.count, errors.count)
+    }
+    loader.releaseURL(prepared)
+  }
+
   func testOldContextReleaseDoesNotRemoveNewPreparation() throws {
     let uri = "https://example.invalid/private.mp4?signature=one"
     let old = try XCTUnwrap(loader.prepareURL(
@@ -2242,14 +2530,36 @@ final class StreamingPrimitivesTests: XCTestCase {
     XCTAssertTrue(budget.acquireTransfer())
     XCTAssertFalse(budget.acquireTransfer())
     var woken: [Int] = []
+    let queue = DispatchQueue(label: "budget-waiters")
     let first = UUID()
-    budget.enqueueWaiter(id: first, queue: .main) { woken.append(1) }
-    budget.enqueueWaiter(id: UUID(), queue: .main) { woken.append(2) }
-    budget.enqueueWaiter(id: first, queue: .main) { woken.append(9) }
+    budget.enqueueWaiter(id: first, queue: queue) { woken.append(1) }
+    budget.enqueueWaiter(id: UUID(), queue: queue) { woken.append(2) }
+    budget.enqueueWaiter(id: first, queue: queue) { woken.append(9) }
     budget.releaseTransfer()
-    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    queue.sync {}
     XCTAssertEqual(woken, [1])
+    XCTAssertEqual(budget.activeTransfers, 1)
+    XCTAssertFalse(budget.acquireTransfer())
+    budget.releaseTransfer()
+    queue.sync {}
+    XCTAssertEqual(woken, [1, 2])
+    budget.releaseTransfer()
     XCTAssertEqual(budget.activeTransfers, 0)
+  }
+
+  func testWaiterRegistrationImmediatelyReservesNewlyFreedSlot() {
+    let budget = MediaTransferBudget(limits: .init(maxActiveTransfers: 1))
+    let queue = DispatchQueue(label: "budget-recheck")
+    XCTAssertTrue(budget.acquireTransfer())
+    XCTAssertFalse(budget.acquireTransfer())
+    budget.releaseTransfer()
+    var woke = false
+    budget.enqueueWaiter(id: UUID(), queue: queue) { woke = true }
+    queue.sync {}
+    XCTAssertTrue(woke)
+    XCTAssertEqual(budget.activeTransfers, 1)
+    XCTAssertFalse(budget.acquireTransfer())
+    budget.releaseTransfer()
   }
 }
 
@@ -2283,6 +2593,99 @@ final class MediaDiskCacheClientTests: XCTestCase {
     cache.adopt(reservation, contentType: "public.mpeg-4") { pin = $0; adopted.fulfill() }
     wait(for: [adopted], timeout: 2)
     return pin
+  }
+
+  func testColdIndexLoadRemovesOnlyUnindexedCacheFiles() throws {
+    let identity = MediaDiskCache.key(for: "https://example.test/indexed.mp4")
+    let orphan = MediaDiskCache.key(for: "https://example.test/orphan.mp4")
+    let enabled = cache.register(enabled: true, maxBytes: 4096)
+    let pin = try XCTUnwrap(try stage(enabled, identity: identity, bytes: 100))
+    cache.unpin(pin)
+    cache.release(enabled)
+    cache.waitForPendingWorkForTesting()
+    let orphanURL = root.appendingPathComponent(orphan)
+    let noteURL = root.appendingPathComponent("note.txt")
+    try Data(repeating: 3, count: 1024).write(to: orphanURL)
+    try Data([1]).write(to: noteURL)
+    let cold = MediaDiskCache(rootURL: root)
+    let disabled = cold.register(enabled: false, maxBytes: 4096)
+    let loaded = expectation(description: "cold index")
+    cold.evict(identities: ["missing"]) { loaded.fulfill() }
+    wait(for: [loaded], timeout: 2)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: orphanURL.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: cold.fileURL(forKey: identity).path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: noteURL.path))
+    let cleared = expectation(description: "clear indexed file")
+    cold.evictAll { cleared.fulfill() }
+    wait(for: [cleared], timeout: 2)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: cold.fileURL(forKey: identity).path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: noteURL.path))
+    cold.release(disabled)
+  }
+
+  func testColdEmptyIndexKeepsUnrelatedFilesAndSymlinks() throws {
+    let enabled = cache.register(enabled: true, maxBytes: 4096)
+    cache.waitForPendingWorkForTesting()
+    cache.release(enabled)
+    cache.waitForPendingWorkForTesting()
+    let orphan = root.appendingPathComponent(MediaDiskCache.key(for: "orphan"))
+    let link = root.appendingPathComponent(MediaDiskCache.key(for: "link"))
+    let directory = root.appendingPathComponent(MediaDiskCache.key(for: "directory"), isDirectory: true)
+    let note = root.appendingPathComponent("note.txt")
+    try Data([1]).write(to: orphan)
+    try Data([2]).write(to: note)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: note)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    let cold = MediaDiskCache(rootURL: root)
+    let disabled = cold.register(enabled: false, maxBytes: 4096)
+    let loaded = expectation(description: "empty cold index")
+    cold.evict(identities: ["missing"]) { loaded.fulfill() }
+    wait(for: [loaded], timeout: 2)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: note.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: link.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: directory.path))
+    cold.release(disabled)
+  }
+
+  func testColdEvictionsLoadThePersistedIndexWithOnlyDisabledClients() throws {
+    let enabled = cache.register(enabled: true, maxBytes: 1000)
+    for identity in ["a", "b"] {
+      let pin = try XCTUnwrap(try stage(enabled, identity: identity, bytes: 100))
+      cache.unpin(pin)
+    }
+    cache.release(enabled)
+    cache.waitForPendingWorkForTesting()
+
+    let cold = MediaDiskCache(rootURL: root)
+    let disabled = cold.register(enabled: false, maxBytes: 1000)
+    let evicted = expectation(description: "cold single eviction")
+    cold.evict(identities: ["a"]) { evicted.fulfill() }
+    wait(for: [evicted], timeout: 2)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: cold.fileURL(forKey: "a").path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: cold.fileURL(forKey: "b").path))
+    cold.release(disabled)
+
+    let reopened = MediaDiskCache(rootURL: root)
+    let reopenedClient = reopened.register(enabled: true, maxBytes: 1000)
+    XCTAssertNil(reopened.cachedFile(forIdentity: "a", client: reopenedClient))
+    XCTAssertNotNil(reopened.cachedFile(forIdentity: "b", client: reopenedClient))
+    reopened.release(reopenedClient)
+    reopened.waitForPendingWorkForTesting()
+
+    let coldAgain = MediaDiskCache(rootURL: root)
+    let disabledAgain = coldAgain.register(enabled: false, maxBytes: 1000)
+    let evictedAll = expectation(description: "cold eviction of all entries")
+    coldAgain.evictAll { evictedAll.fulfill() }
+    wait(for: [evictedAll], timeout: 2)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: coldAgain.fileURL(forKey: "b").path))
+    let usage = expectation(description: "empty usage")
+    coldAgain.usageBytes { bytes in
+      XCTAssertEqual(bytes, 0)
+      usage.fulfill()
+    }
+    wait(for: [usage], timeout: 2)
+    coldAgain.release(disabledAgain)
   }
 
   func testDisabledClientNeverReadsOrWritesWhileAnotherEngineCaches() throws {
@@ -2400,6 +2803,7 @@ private final class MediaStubProtocol: URLProtocol {
     var declaresLength = true
     var etags: [String]?
     var contentRangeShift: Int64 = 0
+    var beforeFirstResponse: (() -> Void)?
   }
 
   private static let lock = NSLock()
@@ -2423,6 +2827,7 @@ private final class MediaStubProtocol: URLProtocol {
       Self.recorded.append(request)
       return (Self.behavior, Self.recorded.count - 1)
     }
+    if index == 0 { behavior.beforeFirstResponse?() }
     let total = Int64(behavior.payload.count)
     var start: Int64 = 0
     var end = total - 1
@@ -2496,14 +2901,17 @@ final class StreamingLoaderTests: XCTestCase {
     }
   }
 
-  private func makeLoader(limits: MediaTransferBudget.Limits) {
+  private func makeLoader(
+    limits: MediaTransferBudget.Limits,
+    queue: DispatchQueue = DispatchQueue(label: "streaming-tests.\(UUID().uuidString)")
+  ) {
     loader?.shutdown()
     budget = MediaTransferBudget(limits: limits)
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [MediaStubProtocol.self]
     loader = CachingResourceLoader(
       sessionConfiguration: configuration,
-      queue: DispatchQueue(label: "streaming-tests.\(UUID().uuidString)"),
+      queue: queue,
       cache: cache, budget: budget
     )
     failures = []
@@ -2576,6 +2984,82 @@ final class StreamingLoaderTests: XCTestCase {
     (try? FileManager.default.contentsOfDirectory(
       at: root.appendingPathComponent("staging"), includingPropertiesForKeys: nil
     )) ?? []
+  }
+
+  private func assertEvictionKeepsActivePlayer(identities: Set<String>?) throws {
+    let started = expectation(description: "first request")
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    MediaStubProtocol.reset(.init(payload: fixture, beforeFirstResponse: {
+      started.fulfill()
+      _ = gate.wait(timeout: .now() + 10)
+    }))
+    let client = cache.register(enabled: true, maxBytes: Int64(fixture.count * 3))
+    defer { cache.release(client) }
+    let asset = try XCTUnwrap(loader.prepareAsset(for: uri, headers: headers, client: client))
+    let item = AVPlayerItem(asset: asset)
+    let player = AVPlayer(playerItem: item)
+    player.isMuted = true
+    defer { player.pause(); withExtendedLifetime(player) {} }
+    wait(for: [started], timeout: 10)
+    let evicted = expectation(description: "evicted")
+    loader.evictCachedMedia(identities: identities) { evicted.fulfill() }
+    wait(for: [evicted], timeout: 10)
+    gate.signal()
+    let deadline = Date().addingTimeInterval(10)
+    while Date() < deadline, item.status == .unknown {
+      RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    XCTAssertEqual(item.status, .readyToPlay, "\(String(describing: item.error))")
+    player.play()
+    while Date() < deadline, player.currentTime().seconds < 0.3, item.status != .failed {
+      RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    XCTAssertGreaterThanOrEqual(player.currentTime().seconds, 0.3)
+    XCTAssertTrue(failures.isEmpty, "\(failures)")
+    XCTAssertEqual(storage().entries, 0)
+    XCTAssertEqual(storage().reserved, 0)
+    XCTAssertTrue(stagingFiles().isEmpty)
+  }
+
+  func testClearDuringDemandKeepsPlayerAlive() throws {
+    try assertEvictionKeepsActivePlayer(identities: nil)
+  }
+
+  func testTargetedEvictionDuringDemandKeepsPlayerAlive() throws {
+    try assertEvictionKeepsActivePlayer(identities: [identity])
+  }
+
+  func testCancelledGrantedWaiterHandsSlotToNextAsset() throws {
+    let queue = DispatchQueue(label: "streaming-admission")
+    makeLoader(limits: .init(maxActiveTransfers: 1), queue: queue)
+    MediaStubProtocol.reset(.init(payload: fixture))
+    XCTAssertTrue(budget.acquireTransfer())
+    let a = try XCTUnwrap(loader.prepareAsset(for: "https://media.test/a.mp4", headers: [:]))
+    let c = try XCTUnwrap(loader.prepareAsset(for: "https://media.test/c.mp4", headers: [:]))
+    a.loadValuesAsynchronously(forKeys: ["duration"]) {}
+    var deadline = Date().addingTimeInterval(10)
+    while Date() < deadline, budget.waitingTransfers < 1 {
+      RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    XCTAssertEqual(budget.waitingTransfers, 1)
+    let done = expectation(description: "next asset loaded")
+    c.loadValuesAsynchronously(forKeys: ["duration"]) { done.fulfill() }
+    deadline = Date().addingTimeInterval(10)
+    while Date() < deadline, budget.waitingTransfers < 2 {
+      RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    XCTAssertEqual(budget.waitingTransfers, 2)
+    queue.sync {
+      loader.releaseURL(a.url)
+      budget.releaseTransfer()
+    }
+    wait(for: [done], timeout: 10)
+    XCTAssertEqual(c.statusOfValue(forKey: "duration", error: nil), .loaded)
+    XCTAssertFalse(MediaStubProtocol.requests.contains { $0.url?.path == "/a.mp4" })
+    withExtendedLifetime((a, c)) {}
+    loader.shutdown()
+    XCTAssertEqual(budget.activeTransfers, 0)
   }
 
   private func assertBoundedRangeRequests(file: StaticString = #filePath, line: UInt = #line) {

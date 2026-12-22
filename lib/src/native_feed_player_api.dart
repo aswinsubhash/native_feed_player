@@ -6,9 +6,26 @@ import 'package:flutter/foundation.dart';
 import '../native_feed_player_platform_interface.dart';
 import 'controller_release.dart';
 import 'feed_player_config.dart';
+import 'feed_player_exception.dart';
 import 'feed_source.dart';
 import 'playback_error.dart';
 import 'video_controller.dart';
+
+List<FeedSource> _snapshotSources(List<FeedSource> sources) =>
+    List<FeedSource>.unmodifiable(
+      sources.map(
+        (FeedSource source) => FeedSource(
+          id: source.id,
+          uri: source.uri,
+          kind: source.kind,
+          cacheKey: source.cacheKey,
+          headers: Map<String, String>.unmodifiable(source.headers),
+          trustedHeaderOrigins: List<String>.unmodifiable(
+            source.trustedHeaderOrigins,
+          ),
+        ),
+      ),
+    );
 
 /// Coordinates feed sources and native playback controllers.
 ///
@@ -33,6 +50,7 @@ class FeedPlayer {
   }
 
   final FeedPlayerPlatform _platform;
+  Map<int, ControllerReleaseReason>? _creatingReleases;
   static final Expando<_FeedSession> _sessions = Expando<_FeedSession>();
   late final _FeedSession _session = _sessions[_platform] ??= _FeedSession();
 
@@ -82,7 +100,7 @@ class FeedPlayer {
   /// Replaces the whole feed.
   Future<void> setSources(List<FeedSource> sources) {
     _ensureNotDisposed();
-    final List<FeedSource> nextSources = List<FeedSource>.unmodifiable(sources);
+    final List<FeedSource> nextSources = _snapshotSources(sources);
     _validateSources(nextSources);
     _assertUniqueIds(nextSources);
     return _serialize(() async {
@@ -98,21 +116,14 @@ class FeedPlayer {
             controller,
       ];
 
-      await _platform.setSources(nextSources);
-
-      _sources
-        ..clear()
-        ..addAll(nextSources);
-      for (final FeedController controller in removedControllers) {
-        controller.markReleased(ControllerReleaseReason.disposed);
-      }
+      await _replaceSources(nextSources, removedControllers);
     });
   }
 
   /// Appends sources without renumbering existing entries.
   Future<void> appendSources(List<FeedSource> sources) {
     _ensureNotDisposed();
-    final List<FeedSource> appended = List<FeedSource>.unmodifiable(sources);
+    final List<FeedSource> appended = _snapshotSources(sources);
     _validateSources(appended);
     _assertUniqueIds(appended);
     return _serialize(() async {
@@ -143,16 +154,36 @@ class FeedPlayer {
         for (final FeedSource source in _sources)
           if (!removed.contains(source.id)) source,
       ];
-      await _platform.setSources(remaining);
+      final List<FeedController> removedControllers = <FeedController>[
+        for (final String sourceId in removed)
+          if (_controllersBySourceId[sourceId]
+              case final FeedController controller)
+            controller,
+      ];
+      await _replaceSources(remaining, removedControllers);
+    });
+  }
+
+  Future<void> _replaceSources(
+    List<FeedSource> sources,
+    List<FeedController> removedControllers,
+  ) async {
+    for (final FeedController controller in removedControllers) {
+      controller.pendingSourceRelease = true;
+    }
+    try {
+      await _platform.setSources(sources);
       _sources
         ..clear()
-        ..addAll(remaining);
-      for (final String sourceId in removed) {
-        _controllersBySourceId[sourceId]?.markReleased(
-          ControllerReleaseReason.disposed,
-        );
+        ..addAll(sources);
+      for (final FeedController controller in removedControllers) {
+        controller.markReleased(ControllerReleaseReason.disposed);
       }
-    });
+    } finally {
+      for (final FeedController controller in removedControllers) {
+        controller.pendingSourceRelease = false;
+      }
+    }
   }
 
   /// Returns a live controller for [sourceId], creating one if needed.
@@ -191,11 +222,30 @@ class FeedPlayer {
         _forget(cached);
       }
 
-      final int controllerId = await _platform.createController(
-        sourceId: sourceId,
-        autoPlay: autoPlay,
-        looping: looping,
-      );
+      late final int controllerId;
+      for (int attempt = 0; ; attempt++) {
+        final Map<int, ControllerReleaseReason> releases =
+            <int, ControllerReleaseReason>{};
+        _creatingReleases = releases;
+        final int id;
+        try {
+          id = await _platform.createController(
+            sourceId: sourceId,
+            autoPlay: autoPlay,
+            looping: looping,
+          );
+        } finally {
+          _creatingReleases = null;
+        }
+        final ControllerReleaseReason? reason = releases[id];
+        if (reason == null) {
+          controllerId = id;
+          break;
+        }
+        if (attempt != 0 || reason != ControllerReleaseReason.evicted) {
+          throw ControllerReleasedError(controllerId: id, reason: reason);
+        }
+      }
       final FeedController controller = FeedController(
         controllerId: controllerId,
         sourceId: sourceId,
@@ -309,6 +359,11 @@ class FeedPlayer {
   void _onNativeRelease(ControllerReleaseEvent event) {
     final String? sourceId = _sourceIdsByControllerId[event.controllerId];
     if (sourceId == null) {
+      final Map<int, ControllerReleaseReason>? releases = _creatingReleases;
+      if (releases != null) {
+        releases.putIfAbsent(event.controllerId, () => event.reason);
+        if (releases.length > 64) releases.remove(releases.keys.first);
+      }
       return;
     }
     final FeedController? controller = _controllersBySourceId[sourceId];

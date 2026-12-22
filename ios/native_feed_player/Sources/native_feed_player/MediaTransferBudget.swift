@@ -59,11 +59,14 @@ final class MediaTransferBudget {
     }
   }
 
-  /// Frees a transfer slot and wakes the longest-waiting request, if any.
+  /// Hands the occupied slot to the next waiter, which must start or return it.
   func releaseTransfer() {
     let waiter: (id: UUID, queue: DispatchQueue, wake: () -> Void)? = lock.withLock {
-      active = max(0, active - 1)
-      return waiters.isEmpty ? nil : waiters.removeFirst()
+      guard !waiters.isEmpty else {
+        active = max(0, active - 1)
+        return nil
+      }
+      return waiters.removeFirst()
     }
     if let waiter {
       waiter.queue.async(execute: waiter.wake)
@@ -71,11 +74,16 @@ final class MediaTransferBudget {
   }
 
   func enqueueWaiter(id: UUID, queue: DispatchQueue, wake: @escaping () -> Void) {
-    lock.withLock {
-      if !waiters.contains(where: { $0.id == id }) {
-        waiters.append((id, queue, wake))
+    let granted = lock.withLock {
+      guard !waiters.contains(where: { $0.id == id }) else { return false }
+      if active < limits.maxActiveTransfers {
+        active += 1
+        return true
       }
+      waiters.append((id, queue, wake))
+      return false
     }
+    if granted { queue.async(execute: wake) }
   }
 
   func removeWaiter(id: UUID) {
@@ -85,4 +93,5 @@ final class MediaTransferBudget {
   var retainedBytes: Int { lock.withLock { retained } }
   var peakRetainedBytes: Int { lock.withLock { peakRetained } }
   var activeTransfers: Int { lock.withLock { active } }
+  var waitingTransfers: Int { lock.withLock { waiters.count } }
 }

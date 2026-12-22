@@ -17,6 +17,7 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -130,7 +131,7 @@ internal fun RegisteredSource.mediaItem(): MediaItem {
  * [SimpleCache] exclusively locks its directory, so only one instance may
  * exist. Construction and index scans run on a background [Executor] because
  * they touch disk; consumers either await [awaitCache] from a loader thread or
- * observe [isReady]. Engine attachment is reference-counted with [retain] and
+ * observe [isReady]. Enabled sessions are reference-counted with [retain] and
  * [release] so concurrent Flutter engines share one live instance instead of
  * fighting over the directory lock.
  */
@@ -144,8 +145,12 @@ internal object MediaCache {
 
     private var cache: SimpleCache? = null
     private var databaseProvider: StandaloneDatabaseProvider? = null
+    private val directoryLock = Any()
     private var configuredMaxBytes: Long = 0
-    private val cacheKeysBySource = mutableMapOf<String, MutableSet<String>>()
+
+    @VisibleForTesting
+    @Synchronized
+    internal fun configuredMaxBytesForTesting(): Long = configuredMaxBytes
 
     /** Completes once the current configure attempt finishes (null = no cache). */
     @Volatile
@@ -156,7 +161,7 @@ internal object MediaCache {
     @Volatile
     private var configureGeneration = 0
 
-    /** Live engine count; the cache is torn down when it reaches zero. */
+    /** Enabled session count; the cache is torn down when it reaches zero. */
     private var refCount = 0
 
     @Synchronized
@@ -164,7 +169,7 @@ internal object MediaCache {
         refCount += 1
     }
 
-    /** Drops one engine reference; tears the cache down at zero. */
+    /** Drops one enabled session reference; tears the cache down at zero. */
     @Synchronized
     fun release() {
         refCount = (refCount - 1).coerceAtLeast(0)
@@ -183,90 +188,87 @@ internal object MediaCache {
      * Configures the cache. Disk work runs on [executor]; the call returns
      * immediately and playback degrades to uncached until [isReady].
      */
-    @Synchronized
-    fun configure(context: Context, enabled: Boolean, maxBytes: Long, executor: Executor) {
-        val liveOrOpening = cache != null || !readiness.isDone
-        if (!enabled) {
-            // A disabled engine bypasses the cache per source; tearing the
-            // shared instance down would break other engines' reads.
-            if (refCount <= 1) {
-                teardown()
+    fun configure(context: Context, maxBytes: Long, executor: Executor) {
+        val future = CompletableFuture<SimpleCache?>()
+        val generation = synchronized(this) {
+            val liveOrOpening = cache != null || !readiness.isDone
+            if (liveOrOpening && configuredMaxBytes == maxBytes) {
+                return
             }
-            return
+            // Another enabled session still uses the live cache; re-creating it
+            // would break its reads. Reconfigure once that session is released.
+            if (liveOrOpening && refCount > 1) {
+                if (configuredMaxBytes != maxBytes) {
+                    Log.w(
+                        TAG,
+                        "MediaCache budget change to $maxBytes bytes ignored while " +
+                            "another enabled session is active; reconfigure after release."
+                    )
+                }
+                return
+            }
+            teardown()
+            readiness = future
+            configuredMaxBytes = maxBytes
+            ++configureGeneration
         }
-        if (liveOrOpening && configuredMaxBytes == maxBytes) {
-            return
+        executor.execute {
+            synchronized(directoryLock) {
+                if (generation == configureGeneration) {
+                    openCache(context, maxBytes, generation, future)
+                }
+            }
         }
-        // Another engine still plays through the live cache; re-creating it
-        // under them would break their reads. The new budget applies on the
-        // next configure after that engine detaches.
-        if (liveOrOpening && refCount > 1) {
-            if (configuredMaxBytes != maxBytes) {
-                Log.w(
-                    TAG,
-                    "MediaCache budget change to $maxBytes bytes ignored while " +
-                        "another engine is attached; reconfigure after detach."
+    }
+
+    private fun openCache(context: Context, maxBytes: Long, generation: Int, future: CompletableFuture<SimpleCache?>) {
+        val appContext = context.applicationContext
+        val provider = StandaloneDatabaseProvider(appContext)
+        var created: SimpleCache? = null
+        try {
+            val factory = cacheFactory
+            created = if (factory != null) {
+                factory(
+                    File(appContext.cacheDir, CACHE_DIRECTORY),
+                    LeastRecentlyUsedCacheEvictor(maxBytes),
+                    provider
+                )
+            } else {
+                SimpleCache(
+                    File(appContext.cacheDir, CACHE_DIRECTORY),
+                    LeastRecentlyUsedCacheEvictor(maxBytes),
+                    provider
                 )
             }
-            return
-        }
-
-        teardown()
-        val generation = ++configureGeneration
-        val future = CompletableFuture<SimpleCache?>()
-        readiness = future
-        // Recorded up front so an identical request during opening is a no-op.
-        configuredMaxBytes = maxBytes
-        executor.execute {
-            val appContext = context.applicationContext
-            val provider = StandaloneDatabaseProvider(appContext)
-            var created: SimpleCache? = null
-            try {
-                val factory = cacheFactory
-                created = if (factory != null) {
-                    factory(
-                        File(appContext.cacheDir, CACHE_DIRECTORY),
-                        LeastRecentlyUsedCacheEvictor(maxBytes),
-                        provider
-                    )
+            created.checkInitialization()
+            // Publish the cache and complete the future under one monitor:
+            // teardown() or a newer configure() running in between could
+            // otherwise release the cache we just stored (double release)
+            // or leave waiters blocked on a future that never resolves.
+            synchronized(this@MediaCache) {
+                if (generation == configureGeneration) {
+                    databaseProvider = provider
+                    cache = created
+                    invalidateLegacyCacheKeys()
+                    future.complete(created)
                 } else {
-                    SimpleCache(
-                        File(appContext.cacheDir, CACHE_DIRECTORY),
-                        LeastRecentlyUsedCacheEvictor(maxBytes),
-                        provider
-                    )
-                }
-                // Publish the cache and complete the future under one monitor:
-                // teardown() or a newer configure() running in between could
-                // otherwise release the cache we just stored (double release)
-                // or leave waiters blocked on a future that never resolves.
-                synchronized(this@MediaCache) {
-                    if (generation == configureGeneration) {
-                        databaseProvider = provider
-                        cache = created
-                        invalidateLegacyCacheKeys()
-                        rebuildSourceKeyGroups()
-                        future.complete(created)
-                    } else {
-                        runCatching { created.release() }
-                        runCatching { provider.close() }
-                        future.complete(null)
-                    }
-                }
-            } catch (error: Throwable) {
-                synchronized(this@MediaCache) {
-                    if (generation == configureGeneration) {
-                        runCatching { created?.release() }
-                        cache = null
-                        databaseProvider = null
-                        configuredMaxBytes = 0
-                        cacheKeysBySource.clear()
-                    }
+                    runCatching { created.release() }
                     runCatching { provider.close() }
                     future.complete(null)
                 }
-                Log.w(TAG, "MediaCache failed to open; playing uncached.", error)
             }
+        } catch (error: Throwable) {
+            synchronized(this@MediaCache) {
+                runCatching { created?.release() }
+                if (generation == configureGeneration) {
+                    cache = null
+                    databaseProvider = null
+                    configuredMaxBytes = 0
+                }
+                runCatching { provider.close() }
+                future.complete(null)
+            }
+            Log.w(TAG, "MediaCache failed to open; playing uncached.", error)
         }
     }
 
@@ -336,22 +338,44 @@ internal object MediaCache {
         )
     }
 
-    @Synchronized
-    fun evict(sourceIdentity: String) {
-        val activeCache = cache ?: return
-        for (key in keysForSource(activeCache, sourceIdentity)) {
-            removeKey(activeCache, key)
+    fun evictCachedMedia(context: Context, identities: Set<String>?, isCurrent: () -> Boolean = { true }) {
+        if (identities != null && identities.isEmpty()) return
+        val opening = readiness
+        if (!opening.isDone) opening.get(CACHE_READY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        synchronized(directoryLock) {
+            synchronized(this) {
+                if (!isCurrent()) return
+                val current = cache
+                if (current != null) {
+                    removeCachedMedia(current, identities)
+                    return
+                }
+                check(readiness.isDone) { "Media cache is opening" }
+                val appContext = context.applicationContext
+                val dir = File(appContext.cacheDir, CACHE_DIRECTORY)
+                if (!dir.exists()) return
+                val provider = StandaloneDatabaseProvider(appContext)
+                try {
+                    val temporary = SimpleCache(dir, NoOpCacheEvictor(), provider)
+                    try {
+                        temporary.checkInitialization()
+                        if (isCurrent()) removeCachedMedia(temporary, identities)
+                    } finally {
+                        temporary.release()
+                    }
+                } finally {
+                    provider.close()
+                }
+            }
         }
-        cacheKeysBySource.remove(sourceIdentity)
     }
 
-    @Synchronized
-    fun evictAll() {
-        val activeCache = cache ?: return
-        for (key in activeCache.keys.toList()) {
-            removeKey(activeCache, key)
+    private fun removeCachedMedia(store: SimpleCache, identities: Set<String>?) {
+        for (key in store.keys.toList()) {
+            if (identities == null || key.substringBefore('/') in identities) {
+                store.removeResource(key)
+            }
         }
-        cacheKeysBySource.clear()
     }
 
     /** Tears the cache down regardless of the reference count. */
@@ -363,7 +387,6 @@ internal object MediaCache {
         runCatching { databaseProvider?.close() }
         databaseProvider = null
         configuredMaxBytes = 0
-        cacheKeysBySource.clear()
         // Unblock any loader thread still waiting on the previous attempt.
         readiness.complete(null)
         readiness = CompletableFuture.completedFuture(null)
@@ -446,14 +469,11 @@ internal object MediaCache {
         if (activeCache == null) {
             return http
         }
-        val sourceIdentity = source.cacheIdentity
         return CacheDataSource.Factory()
             .setCache(activeCache)
             .setUpstreamDataSourceFactory(http)
             .setCacheKeyFactory { dataSpec ->
-                CacheIdentity.cacheKey(source, dataSpec.uri.toString()).also { key ->
-                    registerCacheKey(sourceIdentity, key)
-                }
+                CacheIdentity.cacheKey(source, dataSpec.uri.toString())
             }
             // Bypass the cache after a cache read or write error.
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
@@ -491,16 +511,9 @@ internal object MediaCache {
             )
             .build()
 
-    @Synchronized
-    private fun registerCacheKey(sourceIdentity: String, key: String) {
-        cacheKeysBySource.getOrPut(sourceIdentity) { mutableSetOf() }.add(key)
-    }
-
     private fun keysForSource(activeCache: SimpleCache, sourceIdentity: String): Set<String> {
         val prefix = "$sourceIdentity/"
-        val persisted = activeCache.keys.filterTo(mutableSetOf()) { it.startsWith(prefix) }
-        cacheKeysBySource[sourceIdentity]?.let { persisted.addAll(it) }
-        return persisted
+        return activeCache.keys.filterTo(mutableSetOf()) { it.startsWith(prefix) }
     }
 
     private fun removeKey(activeCache: SimpleCache, key: String) {
@@ -516,14 +529,4 @@ internal object MediaCache {
         }
     }
 
-    private fun rebuildSourceKeyGroups() {
-        val activeCache = cache ?: return
-        cacheKeysBySource.clear()
-        for (key in activeCache.keys) {
-            val sourceIdentity = key.substringBefore('/', missingDelimiterValue = "")
-            if (sourceIdentity.startsWith(CacheIdentity.CACHE_KEY_PREFIX)) {
-                registerCacheKey(sourceIdentity, key)
-            }
-        }
-    }
 }

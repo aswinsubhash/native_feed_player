@@ -335,17 +335,11 @@ class _NativeVideoViewState extends State<NativeVideoView> {
         : controller.platform.detachView(controllerId: controller.controllerId);
   }
 
-  void _onPlatformViewCreated(
-    int viewId,
-    int generation,
-    FeedController controller,
-  ) {
+  void _onPlatformViewCreated(int viewId, GlobalKey key) {
     if (!mounted ||
         _disposed ||
-        generation != _generation ||
-        !identical(widget.controller, controller) ||
-        widget.renderMode != RenderMode.platformView ||
-        controller.isReleased) {
+        !identical(_platformViewKey, key) ||
+        _usesTexture) {
       return;
     }
     _generation += 1;
@@ -376,28 +370,27 @@ class _NativeVideoViewState extends State<NativeVideoView> {
           : Texture(textureId: textureId);
     }
 
-    final int generation = _generation;
-    final FeedController controller = widget.controller;
+    final GlobalKey key = _platformViewKey;
     switch (defaultTargetPlatform) {
       case TargetPlatform.android:
         // Android renders through a TextureView scaled by the FittedBox
         // above, so unlike iOS there is no native fit to forward and no
         // reason to recreate the platform view when the fit changes.
         return AndroidView(
-          key: _platformViewKey,
+          key: key,
           viewType: _viewType,
           creationParamsCodec: const StandardMessageCodec(),
           onPlatformViewCreated: (int viewId) =>
-              _onPlatformViewCreated(viewId, generation, controller),
+              _onPlatformViewCreated(viewId, key),
         );
       case TargetPlatform.iOS:
         return UiKitView(
-          key: _platformViewKey,
+          key: key,
           viewType: _viewType,
           creationParams: <String, Object>{'fit': _effectiveFit.name},
           creationParamsCodec: const StandardMessageCodec(),
           onPlatformViewCreated: (int viewId) =>
-              _onPlatformViewCreated(viewId, generation, controller),
+              _onPlatformViewCreated(viewId, key),
         );
       case TargetPlatform.fuchsia:
       case TargetPlatform.linux:

@@ -232,11 +232,7 @@ final class MediaDiskCache {
     // they always see a fully loaded index.
     queue.async(flags: .barrier) {
       try? self.fileManager.createDirectory(at: self.rootURL, withIntermediateDirectories: true)
-      if !self.indexLoaded {
-        self.indexLoaded = true
-        self.loadIndexLocked()
-        self.removeOrphanedWorkLocked()
-      }
+      self.ensureIndexLoadedLocked()
       self.enforceBudgetLocked()
     }
     return client
@@ -535,6 +531,7 @@ final class MediaDiskCache {
   /// download that finishes afterwards cannot repopulate an evicted entry.
   func evict(identities: Set<String>, completion: @escaping () -> Void) {
     queue.async(flags: .barrier) {
+      self.ensureIndexLoadedLocked()
       for identity in identities {
         self.identityEpochs[identity, default: 0] += 1
         if self.entries[identity] != nil {
@@ -548,6 +545,7 @@ final class MediaDiskCache {
 
   func evictAll(completion: @escaping () -> Void) {
     queue.async(flags: .barrier) {
+      self.ensureIndexLoadedLocked()
       self.evictionEpoch += 1
       for key in Array(self.entries.keys) {
         self.removeEntryLocked(key: key)
@@ -648,6 +646,16 @@ final class MediaDiskCache {
     _ = makeRoomLocked(for: 0)
   }
 
+  private func ensureIndexLoadedLocked() {
+    guard !indexLoaded else {
+      return
+    }
+    try? fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
+    indexLoaded = true
+    loadIndexLocked()
+    removeOrphanedWorkLocked()
+  }
+
   private func loadIndexLocked() {
     guard let data = try? Data(contentsOf: indexURL),
       let index = try? JSONDecoder().decode(Index.self, from: data),
@@ -666,6 +674,22 @@ final class MediaDiskCache {
   private func removeOrphanedWorkLocked() {
     for directory in [stagingURL, retiredURL] {
       try? fileManager.removeItem(at: directory)
+    }
+    guard let files = try? fileManager.contentsOfDirectory(
+      at: rootURL, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+    ) else {
+      return
+    }
+    for url in files {
+      let key = url.lastPathComponent
+      guard entries[key] == nil, key.utf8.count == 64,
+        key.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+        let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+        values.isRegularFile == true, values.isSymbolicLink != true
+      else {
+        continue
+      }
+      try? fileManager.removeItem(at: url)
     }
   }
 

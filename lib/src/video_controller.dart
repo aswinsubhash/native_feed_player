@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 // Constructor parameter names are part of the public API.
 // ignore_for_file: prefer_initializing_formals
@@ -8,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import '../native_feed_player_platform_interface.dart';
 import 'controller_release.dart';
 import 'feed_player_exception.dart';
+import 'messages.g.dart' show ReleaseReasonMessage;
 import 'video_metrics.dart';
 import 'video_playback_state.dart';
 import 'video_size.dart';
@@ -48,6 +50,9 @@ class FeedController {
   Future<void>? _disposeOperation;
   ControllerReleaseReason? _releaseReason;
 
+  @internal
+  bool pendingSourceRelease = false;
+
   /// Whether the native player has been released.
   bool get isReleased => _releaseReason != null;
 
@@ -68,17 +73,17 @@ class FeedController {
 
   Future<void> play() {
     _ensureAlive();
-    return _platform.play(controllerId);
+    return _runCommand(_platform.play(controllerId));
   }
 
   Future<void> pause() {
     _ensureAlive();
-    return _platform.pause(controllerId);
+    return _runCommand(_platform.pause(controllerId));
   }
 
   Future<void> seekTo(Duration position) {
     _ensureAlive();
-    return _platform.seekTo(controllerId, position);
+    return _runCommand(_platform.seekTo(controllerId, position));
   }
 
   /// Sets output level in the range 0..1. Ignored while muted.
@@ -91,12 +96,12 @@ class FeedController {
         'Must be finite and within 0..1.',
       );
     }
-    return _platform.setVolume(controllerId, volume);
+    return _runCommand(_platform.setVolume(controllerId, volume));
   }
 
   Future<void> setMuted(bool muted) {
     _ensureAlive();
-    return _platform.setMuted(controllerId, muted);
+    return _runCommand(_platform.setMuted(controllerId, muted));
   }
 
   /// Playback rate, clamped natively to 0.25..4.
@@ -105,12 +110,12 @@ class FeedController {
     if (!speed.isFinite || speed <= 0.0) {
       throw ArgumentError.value(speed, 'speed', 'Must be finite and positive.');
     }
-    return _platform.setPlaybackSpeed(controllerId, speed);
+    return _runCommand(_platform.setPlaybackSpeed(controllerId, speed));
   }
 
   Future<void> setLooping(bool looping) {
     _ensureAlive();
-    return _platform.setLooping(controllerId, looping);
+    return _runCommand(_platform.setLooping(controllerId, looping));
   }
 
   /// Emits the latest decoded dimensions on listen, then any later changes.
@@ -225,6 +230,26 @@ class FeedController {
     _firstFrameSubscription = null;
     if (subscription != null) {
       unawaited(subscription.cancel());
+    }
+  }
+
+  Future<void> _runCommand(Future<void> operation) async {
+    try {
+      await operation;
+    } on PlatformException catch (error) {
+      if (error.code != 'controller_released') rethrow;
+      final Object? details = error.details;
+      markReleased(
+        details is ReleaseReasonMessage
+            ? releaseReasonFromMessage(details)
+            : (_disposeOperation != null || pendingSourceRelease
+                  ? ControllerReleaseReason.disposed
+                  : ControllerReleaseReason.evicted),
+      );
+      throw ControllerReleasedError(
+        controllerId: controllerId,
+        reason: _releaseReason!,
+      );
     }
   }
 

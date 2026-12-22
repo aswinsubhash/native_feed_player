@@ -11,17 +11,18 @@ struct AdaptivePreloadPolicy {
   static let stableRecoveryIntervalMs: Int64 = 15_000
 
   private(set) var scale = 1.0
-  private var rebuffersSinceDegrade = 0
+  private var recentRebuffersMs: [Int64] = []
   private var stableSinceMs: Int64?
 
   @discardableResult
-  mutating func noteRebuffer(at _: Int64) -> Bool {
+  mutating func noteRebuffer(at uptimeMs: Int64) -> Bool {
     stableSinceMs = nil
-    rebuffersSinceDegrade += 1
-    guard rebuffersSinceDegrade >= Self.rebuffersBeforeDegrade else {
+    recentRebuffersMs.removeAll { uptimeMs - $0 > 30_000 }
+    recentRebuffersMs.append(uptimeMs)
+    guard recentRebuffersMs.count >= Self.rebuffersBeforeDegrade else {
       return false
     }
-    rebuffersSinceDegrade = 0
+    recentRebuffersMs.removeAll()
     let next = max(scale / 2, Self.minimumScale)
     guard next != scale else {
       return false
@@ -39,7 +40,7 @@ struct AdaptivePreloadPolicy {
     guard uptimeMs - stableSinceMs >= Self.stableRecoveryIntervalMs else {
       return false
     }
-    rebuffersSinceDegrade = 0
+    recentRebuffersMs.removeAll()
     self.stableSinceMs = uptimeMs
     guard scale < 1 else {
       return false
@@ -52,14 +53,18 @@ struct AdaptivePreloadPolicy {
   mutating func noteMemoryPressure(at _: Int64) -> Bool {
     let changed = scale != Self.minimumScale
     scale = Self.minimumScale
-    rebuffersSinceDegrade = 0
+    recentRebuffersMs.removeAll()
     stableSinceMs = nil
     return changed
   }
 
   mutating func reset() {
     scale = 1
-    rebuffersSinceDegrade = 0
+    recentRebuffersMs.removeAll()
+    stableSinceMs = nil
+  }
+
+  mutating func interruptPlayback() {
     stableSinceMs = nil
   }
 }
@@ -503,6 +508,9 @@ final class AVPlayerManager {
     }
     managed.wantsToPlay = false
     applyPlaybackIntent(managed)
+    if !controllers.values.contains(where: { $0.id != controllerId && $0.player.timeControlStatus == .playing }) {
+      adaptivePreloadPolicy.interruptPlayback()
+    }
   }
 
   // MARK: - Controls
@@ -913,6 +921,7 @@ final class AVPlayerManager {
   private func onAppBackgrounded() {
     assertMainQueue()
     isBackgrounded = true
+    adaptivePreloadPolicy.interruptPlayback()
     for managed in controllers.values {
       applyPlaybackIntent(managed)
     }
@@ -1000,6 +1009,8 @@ final class AVPlayerManager {
     return controllers[controllerId]?.player
   }
 
+  var preparedSourceIdsForTesting: Set<String> { Set(preparedItems.keys) }
+
   /// Routes texture-mode first pixels through the same idempotent metric path
   /// used by platform-view display readiness.
   func markTextureFirstFrame(controllerId: Int) {
@@ -1047,8 +1058,8 @@ final class AVPlayerManager {
     preloadGeneration += 1
     adaptivePreloadPolicy.noteMemoryPressure(at: AVPlayerManager.currentUptimeMs())
     discardAllPreparedItems()
-    drainPooledPlayers(keep: 0)
     enforceVisibleWindowEviction(forceAggressive: true)
+    drainPooledPlayers(keep: 0)
   }
 
   /// Reduces the preload window after repeated stalls.
@@ -1065,9 +1076,9 @@ final class AVPlayerManager {
     }
   }
 
-  func disposeAll() {
+  func disposeAll(reason: ReleaseReasonMessage = .engineDetached) {
     assertMainQueue()
-    resetSession(reason: .engineDetached)
+    resetSession(reason: reason)
     stopObservingAppLifecycle()
     releaseCacheClient()
   }
@@ -1139,7 +1150,9 @@ final class AVPlayerManager {
       ahead: preloadAhead,
       behind: preloadBehind,
       scale: adaptivePreloadPolicy.scale
-    )
+    ).filter { source in
+      !controllers.values.contains(where: { $0.sourceId == source.id })
+    }.prefix(maxConcurrentPreloads)
     let windowIds = Set(window.map(\.id))
 
     for sourceId in Array(preparedItems.keys) where !windowIds.contains(sourceId) {
@@ -1150,9 +1163,6 @@ final class AVPlayerManager {
     for source in window {
       if availableSlots == 0 {
         break
-      }
-      if controllers.values.contains(where: { $0.sourceId == source.id }) {
-        continue
       }
       if let existing = preparedItems[source.id] {
         if existing.playbackIdentity == source.playbackIdentity {
@@ -1296,24 +1306,15 @@ final class AVPlayerManager {
 
   func clearMediaCache(completion: @escaping () -> Void) {
     assertMainQueue()
-    resourceLoader.cancelAll {
-      MediaDiskCache.shared.evictAll(completion: completion)
-    }
+    resourceLoader.evictCachedMedia(completion: completion)
   }
 
   /// Evicts the given sources, or everything when `sourceIds` is empty.
   func evictCachedMedia(_ sourceIds: [String], completion: @escaping () -> Void) {
     assertMainQueue()
-    guard !sourceIds.isEmpty else {
-      resourceLoader.cancelAll {
-        MediaDiskCache.shared.evictAll(completion: completion)
-      }
-      return
-    }
-    let identities = Set(sourceIds.compactMap { registry.source(id: $0)?.cacheIdentity })
-    resourceLoader.cancel(identities: identities) {
-      MediaDiskCache.shared.evict(identities: identities, completion: completion)
-    }
+    let identities: Set<String>? = sourceIds.isEmpty ? nil
+      : Set(sourceIds.compactMap { registry.source(id: $0)?.cacheIdentity })
+    resourceLoader.evictCachedMedia(identities: identities, completion: completion)
   }
 
   func cacheStatus(sourceId: String, completion: @escaping (CacheStatusMessage) -> Void) {
@@ -1367,8 +1368,8 @@ final class AVPlayerManager {
       return
     }
 
-    let keepAhead = forceAggressive ? 0 : preloadAhead
-    let keepBehind = forceAggressive ? 0 : preloadBehind
+    let (keepAhead, keepBehind) = forceAggressive ? (0, 0)
+      : registry.windowBudgets(ahead: preloadAhead, behind: preloadBehind)
 
     let toEvict = controllers.filter { (_, managed) in
       let rank = registry.source(id: managed.sourceId)?.rank
@@ -1459,6 +1460,9 @@ final class AVPlayerManager {
   ) {
     guard let managed = controllers.removeValue(forKey: controllerId) else {
       return
+    }
+    if !controllers.values.contains(where: { $0.player.timeControlStatus == .playing }) {
+      adaptivePreloadPolicy.interruptPlayback()
     }
     // A released audible controller may leave only muted ones behind.
     if !managed.isMuted, managed.targetVolume > 0, audioSessionActivated {
@@ -1718,6 +1722,11 @@ final class AVPlayerManager {
         guard let self, let managed, self.controllers[managed.id] === managed else {
           return
         }
+        if player.timeControlStatus != .playing,
+          !self.controllers.values.contains(where: { $0.player.timeControlStatus == .playing })
+        {
+          self.adaptivePreloadPolicy.interruptPlayback()
+        }
         if let error = player.error {
           self.reportPlaybackFailure(
             managed,
@@ -1899,6 +1908,8 @@ final class AVPlayerManager {
     }
     if hasPlayingController {
       noteSteadyPlayback()
+    } else {
+      adaptivePreloadPolicy.interruptPlayback()
     }
   }
 

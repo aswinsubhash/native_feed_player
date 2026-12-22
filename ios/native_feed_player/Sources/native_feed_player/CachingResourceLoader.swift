@@ -178,9 +178,11 @@ final class CachingResourceLoader: NSObject {
     var buffer = MediaRangeBuffer()
     var staging: Staging?
     var stagingDeclined = false
+    var fillSuppressed = false
     var cached: (pin: MediaDiskCache.PinnedFile, handle: FileHandle)?
     var fetch: Fetch?
     var waiterId: UUID?
+    var hasTransferGrant = false
     var deliveryScheduled = false
     var closed = false
 
@@ -377,14 +379,31 @@ final class CachingResourceLoader: NSObject {
     }
   }
 
-  /// Explicit eviction: ends transfers for `identities` and discards their
-  /// unfinished staging so nothing repopulates the evicted entries.
+  /// Ends transfers for unused prepared items and discards unfinished staging.
   func cancel(identities: Set<String>, completion: @escaping () -> Void) {
     queue.async {
       for transfer in Array(self.transfers.values) where identities.contains(transfer.identity) {
         self.close(transfer)
       }
       completion()
+    }
+  }
+
+  /// Invalidates storage without finishing AVFoundation's live requests.
+  func evictCachedMedia(identities: Set<String>? = nil, completion: @escaping () -> Void) {
+    queue.async {
+      for transfer in Array(self.transfers.values) where identities?.contains(transfer.identity) ?? true {
+        transfer.stagingDeclined = true
+        transfer.fillSuppressed = true
+        if transfer.fetch?.isFill == true { self.cancelFetch(transfer) }
+        if let staging = transfer.staging, !staging.adopting { self.discardStaging(transfer) }
+        self.pump(transfer)
+      }
+      if let identities {
+        self.cache.evict(identities: identities, completion: completion)
+      } else {
+        self.cache.evictAll(completion: completion)
+      }
     }
   }
 
@@ -746,7 +765,7 @@ extension CachingResourceLoader {
   /// Next uncached range of a reserved staging file, fetched at low priority
   /// once no request is waiting so small clips become fully cached.
   private func fillGap(_ transfer: Transfer) -> Int64? {
-    guard let staging = transfer.staging, !staging.adopting, let length = transfer.contentLength,
+    guard !transfer.fillSuppressed, let staging = transfer.staging, !staging.adopting, let length = transfer.contentLength,
       hasContext(transfer)
     else {
       return nil
@@ -758,12 +777,13 @@ extension CachingResourceLoader {
     if let length = transfer.contentLength, start >= length {
       return
     }
-    guard budget.acquireTransfer() || (!fill && preemptFill() && budget.acquireTransfer()) else {
+    guard transfer.hasTransferGrant || budget.acquireTransfer() || (!fill && preemptFill() && budget.acquireTransfer()) else {
       if !fill {
         waitForTransferSlot(transfer)
       }
       return
     }
+    transfer.hasTransferGrant = false
     if let waiterId = transfer.waiterId {
       budget.removeWaiter(id: waiterId)
       transfer.waiterId = nil
@@ -797,12 +817,18 @@ extension CachingResourceLoader {
     }
     let id = UUID()
     transfer.waiterId = id
-    budget.enqueueWaiter(id: id, queue: queue) { [weak self, weak transfer] in
+    budget.enqueueWaiter(id: id, queue: queue) { [weak self, weak transfer, weak budget] in
       guard let self, let transfer, transfer.waiterId == id else {
+        budget?.releaseTransfer()
         return
       }
       transfer.waiterId = nil
+      transfer.hasTransferGrant = true
       self.pump(transfer)
+      if transfer.hasTransferGrant {
+        transfer.hasTransferGrant = false
+        self.budget.releaseTransfer()
+      }
     }
   }
 
@@ -823,6 +849,16 @@ extension CachingResourceLoader {
     transfersByTask.removeValue(forKey: fetch.task.taskIdentifier)
     fetch.task.cancel()
     budget.releaseTransfer()
+  }
+
+  func finishFailedFetch(_ fetch: Fetch, in transfer: Transfer, error: Error, truncated: Bool = false) {
+    guard fetch.isFill, (error as NSError).domain == NSURLErrorDomain || truncated else {
+      fail(transfer, error)
+      return
+    }
+    cancelFetch(transfer)
+    transfer.fillSuppressed = true
+    pump(transfer)
   }
 
   /// Fails every waiting request and reports non-cancellation failures.
@@ -982,10 +1018,22 @@ extension CachingResourceLoader {
     else {
       return
     }
-    guard let reservation = cache.reserve(bytes: length, identity: transfer.identity, client: client),
-      let writeHandle = try? FileHandle(forWritingTo: reservation.url),
-      let readHandle = try? FileHandle(forReadingFrom: reservation.url)
-    else {
+    guard let reservation = cache.reserve(bytes: length, identity: transfer.identity, client: client) else {
+      transfer.stagingDeclined = true
+      return
+    }
+    let writeHandle: FileHandle
+    let readHandle: FileHandle
+    do {
+      writeHandle = try FileHandle(forWritingTo: reservation.url)
+      do {
+        readHandle = try FileHandle(forReadingFrom: reservation.url)
+      } catch {
+        try? writeHandle.closeCompat()
+        throw error
+      }
+    } catch {
+      cache.cancel(reservation)
       transfer.stagingDeclined = true
       return
     }
@@ -1043,7 +1091,7 @@ extension CachingResourceLoader {
 // MARK: - URLSessionDataDelegate
 
 extension CachingResourceLoader: URLSessionDataDelegate {
-  private enum ResponseOutcome {
+  enum ResponseOutcome {
     case stream
     case endOfResource
   }
@@ -1099,15 +1147,15 @@ extension CachingResourceLoader: URLSessionDataDelegate {
       pump(transfer)
     } catch {
       completionHandler(.cancel)
-      fail(transfer, error)
+      finishFailedFetch(fetch, in: transfer, error: error)
     }
   }
 
-  private func accept(_ response: URLResponse, for fetch: Fetch, in transfer: Transfer) throws -> ResponseOutcome {
+  func accept(_ response: URLResponse, for fetch: Fetch, in transfer: Transfer) throws -> ResponseOutcome {
     let http = response as? HTTPURLResponse
     let status = http?.statusCode ?? 200
     let validator = http?.value(forHTTPHeaderField: "ETag") ?? http?.value(forHTTPHeaderField: "Last-Modified")
-    if let validator, let known = transfer.validator, validator != known {
+    if (status == 200 || status == 206), let validator, let known = transfer.validator, validator != known {
       throw Self.error(.representationChanged, "Media changed on the server during playback.")
     }
     switch status {
@@ -1203,11 +1251,14 @@ extension CachingResourceLoader: URLSessionDataDelegate {
     transfer.fetch = nil
     budget.releaseTransfer()
     if let error {
-      fail(transfer, error)
+      finishFailedFetch(fetch, in: transfer, error: error)
       return
     }
     if let end = fetch.expectedEnd, fetch.position < end {
-      fail(transfer, Self.error(.cacheIO, "Media response ended before all bytes arrived."))
+      finishFailedFetch(
+        fetch, in: transfer, error: Self.error(.cacheIO, "Media response ended before all bytes arrived."),
+        truncated: true
+      )
       return
     }
     if fetch.expectedEnd == nil, fetch.sequential {

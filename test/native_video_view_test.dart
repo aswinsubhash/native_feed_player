@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:native_feed_player/native_feed_player.dart';
 
@@ -579,6 +580,49 @@ void main() {
       expect(tester.element(find.byType(AndroidView)), same(original));
       expect(platform.detachedViewControllerIds, isEmpty);
     } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('Android creation attaches the latest controller after a swap', (
+    WidgetTester tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    final Completer<int> creation = Completer<int>();
+    int created = 0;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform_views,
+      (MethodCall call) async {
+        if (call.method == 'create') {
+          created++;
+          return creation.future;
+        }
+        return null;
+      },
+    );
+    try {
+      final FeedController a = await player.controllerFor('a');
+      final FeedController b = await player.controllerFor('b');
+      Widget view(FeedController controller) => MaterialApp(
+        home: NativeVideoView(
+          controller: controller,
+          renderMode: RenderMode.platformView,
+        ),
+      );
+      await tester.pumpWidget(view(a));
+      await tester.pump();
+      expect(created, 1);
+      await tester.pumpWidget(view(b));
+      creation.complete(9);
+      await tester.pumpAndSettle();
+      await tester.pump();
+      expect(created, 1);
+      expect(platform.attachedViewControllerIds, <int>[b.controllerId]);
+    } finally {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform_views,
+        null,
+      );
       debugDefaultTargetPlatformOverride = null;
     }
   });

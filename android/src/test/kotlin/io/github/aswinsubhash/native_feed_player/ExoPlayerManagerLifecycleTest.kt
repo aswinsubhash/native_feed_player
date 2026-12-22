@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ComponentCallbacks2
 import android.os.Looper
 import androidx.media3.common.Player
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.test.core.app.ApplicationProvider
 import org.junit.After
 import org.junit.Test
@@ -301,6 +302,144 @@ internal class ExoPlayerManagerLifecycleTest {
         manager.setVisibleSource("next")
         shadowOf(Looper.getMainLooper()).idle()
         assertTrue(manager.scheduledPreloadCount() > 0)
+    }
+
+    @Test
+    fun criticalPressureDrainsPlayersEvictedFromTheActiveWindow() {
+        val manager = manager()
+        manager.initialize(config(maxActivePlayers = 2))
+        manager.setSources(listOf(source("visible", 0), source("next", 1)))
+        manager.setVisibleSource("visible")
+        manager.createController(1, "visible", false, false)
+        manager.createController(2, "next", false, false)
+        manager.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        assertNotNull(manager.playerFor(1))
+        assertNull(manager.playerFor(2))
+        assertEquals(0, manager.pooledPlayerCount())
+    }
+
+    @Test
+    fun reverseWindowRetainsBackwardNeighbourAndEvictsForwardNeighbour() {
+        val manager = manager()
+        manager.initialize(config(maxActivePlayers = 3, preloadAhead = 2, preloadBehind = 0))
+        val sources = (0..6).map { source("s$it", it) }
+        manager.setSources(sources)
+        manager.setVisibleSource("s5")
+        manager.createController(1, "s3", false, false)
+        manager.createController(2, "s5", false, false)
+        manager.setVisibleSource("s4")
+        assertNotNull(manager.playerFor(1))
+        assertNull(manager.playerFor(2))
+        manager.setSources(sources.dropLast(1))
+        assertNotNull(manager.playerFor(1))
+    }
+
+    @Test
+    fun disabledPreloadingDoesNotWaitForAnotherEngineToOpenCache() {
+        var open: Runnable? = null
+        MediaCache.retain()
+        try {
+            val context = ApplicationProvider.getApplicationContext<Application>()
+            MediaCache.configure(context, 1048576L) { open = it }
+            assertNotNull(open)
+            val manager = manager()
+            manager.initialize(config())
+            manager.setSources((0..3).map { source("s$it", it) })
+            manager.setVisibleSource("s1")
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(manager.scheduledPreloadCount() > 0)
+            assertEquals(false, manager.preloadManagerUsesCache())
+            open!!.run()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(false, manager.preloadManagerUsesCache())
+        } finally {
+            MediaCache.release()
+        }
+    }
+
+    @Test
+    fun explicitHostDisposalReportsDisposed() {
+        val released = mutableListOf<ReleaseReasonMessage>()
+        val manager = manager { _, reason -> released.add(reason) }
+        manager.initialize(config())
+        manager.setSources(listOf(source("a", 0)))
+        manager.createController(1, "a", false, false)
+        val plugin = NativeFeedPlayerPlugin()
+        NativeFeedPlayerPlugin::class.java.getDeclaredField("exoPlayerManager")
+            .apply { isAccessible = true }.set(plugin, manager)
+        plugin.disposeAll()
+        assertEquals(listOf(ReleaseReasonMessage.DISPOSED), released)
+    }
+
+    @Test
+    fun criticalPressurePreventsDeferredCacheReadyFromRestartingPreloads() {
+        val manager = manager()
+        manager.initialize(config(preloadAhead = 2, preloadBehind = 1))
+        manager.setSources((0..2).map { source("s$it", it) })
+        manager.setVisibleSource("s0")
+        manager.onLowMemory()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(0, manager.scheduledPreloadCount())
+        manager.setVisibleSource("s1")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(manager.scheduledPreloadCount() > 0)
+    }
+
+    @Test
+    fun cacheOwnershipFollowsEnabledSessions() {
+        val first = manager()
+        val second = manager()
+        val enabled = config().copy(cache = CachePolicyMessage(enabled = true, maxBytes = 2_097_152))
+        val reduced = config().copy(cache = CachePolicyMessage(enabled = true, maxBytes = 1_048_576))
+        val disabled = config()
+        first.initialize(enabled)
+        assertTrue(MediaCache.isReady)
+        val firstCache = MediaCache.activeCache()
+        first.initialize(enabled)
+        assertTrue(MediaCache.activeCache() === firstCache)
+        second.initialize(disabled)
+        assertTrue(MediaCache.activeCache() === firstCache)
+        first.initialize(reduced)
+        val original = assertNotNull(MediaCache.activeCache())
+        assertTrue(original !== firstCache)
+        assertEquals(1_048_576L, MediaCache.configuredMaxBytesForTesting())
+        second.initialize(enabled)
+        assertTrue(MediaCache.activeCache() === original)
+        assertEquals(1_048_576L, MediaCache.configuredMaxBytesForTesting())
+        first.disposeAll()
+        assertTrue(MediaCache.activeCache() === original)
+        second.initialize(disabled)
+        assertFalse(MediaCache.isReady)
+        second.initialize(enabled)
+        assertTrue(MediaCache.isReady)
+        assertTrue(MediaCache.activeCache() !== original)
+        assertEquals(2_097_152L, MediaCache.configuredMaxBytesForTesting())
+        second.disposeAll()
+        assertFalse(MediaCache.isReady)
+    }
+
+    @Test
+    fun reinitializingEnabledSessionRetriesFailedCacheOpen() {
+        val manager = manager()
+        val enabled = config().copy(cache = CachePolicyMessage(enabled = true, maxBytes = 1_048_576))
+        var attempts = 0
+        MediaCache.cacheFactory = { directory, evictor, provider ->
+            attempts++
+            if (attempts == 1) throw IllegalStateException("cache open failed")
+            SimpleCache(directory, evictor, provider)
+        }
+        try {
+            manager.initialize(enabled)
+            assertFalse(MediaCache.isReady)
+            manager.initialize(enabled)
+            assertEquals(2, attempts)
+            assertTrue(MediaCache.isReady)
+            manager.disposeAll()
+            assertFalse(MediaCache.isReady)
+        } finally {
+            MediaCache.cacheFactory = null
+            manager.disposeAll()
+        }
     }
 
     @Test

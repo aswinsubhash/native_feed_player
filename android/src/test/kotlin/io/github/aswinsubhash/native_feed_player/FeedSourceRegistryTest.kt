@@ -48,7 +48,7 @@ internal class FeedSourceRegistryTest {
 
         val ids = registry.preloadWindow(ahead = 2, behind = 1).map { it.id }
 
-        assertEquals(listOf("s5", "s4", "s6", "s7"), ids)
+        assertEquals(listOf("s5", "s6", "s4", "s7"), ids)
     }
 
     @Test
@@ -82,6 +82,16 @@ internal class FeedSourceRegistryTest {
         val ids = registry.preloadWindow(ahead = 2, behind = 1).map { it.id }
 
         assertEquals(listOf("s4", "s3", "s5", "s2"), ids)
+    }
+
+    @Test
+    fun singleNeighbourFollowsDirection() {
+        val registry = registry(7)
+        registry.setVisible("s3")
+        assertEquals(listOf("s3", "s4"), registry.preloadWindow(2, 2).take(2).map { it.id })
+        registry.setVisible("s4")
+        registry.setVisible("s3")
+        assertEquals(listOf("s3", "s2"), registry.preloadWindow(2, 2).take(2).map { it.id })
     }
 
     @Test
@@ -355,7 +365,10 @@ internal class FeedSourceRegistryTest {
             val forward = if (registry.direction == ScrollDirection.BACKWARD) 2 else 5
             val backward = if (registry.direction == ScrollDirection.BACKWARD) 5 else 2
             val expected = sources.filter { it.rank - rank in -backward..forward }
-                .sortedBy { kotlin.math.abs(it.rank - rank) }
+                .sortedWith(compareBy<RegisteredSource>(
+                    { kotlin.math.abs(it.rank - rank) },
+                    { if (registry.direction == ScrollDirection.BACKWARD) it.rank else -it.rank }
+                ))
                 .distinctBy { it.requestIdentity }
             assertEquals(expected, registry.preloadWindow(5, 2))
         }

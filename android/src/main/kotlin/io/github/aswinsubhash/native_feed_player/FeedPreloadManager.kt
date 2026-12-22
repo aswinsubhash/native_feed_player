@@ -27,7 +27,7 @@ internal class FeedPreloadManager(
     private inner class DistanceBasedStatusControl :
         TargetPreloadStatusControl<Int, DefaultPreloadManager.PreloadStatus> {
         override fun getTargetPreloadStatus(rankingData: Int): DefaultPreloadManager.PreloadStatus {
-            val rank = registeredRanks[rankingData]
+            val rank = rankings[rankingData]?.rank
                 ?: return DefaultPreloadManager.PreloadStatus.PRELOAD_STATUS_NOT_PRELOADED
             return when (val distance = abs(rank.toLong() - currentRank)) {
                 // The playing item is driven by its own player.
@@ -54,15 +54,14 @@ internal class FeedPreloadManager(
     private val builder: DefaultPreloadManager.Builder
     private val delegate: DefaultPreloadManager
     private data class Registration(val item: MediaItem, val rankingToken: Int)
+    private data class Ranking(val rank: Int, val order: Int)
 
     private val addedItemsByIdentity = mutableMapOf<String, Registration>()
-    private val registeredRanks = ConcurrentHashMap<Int, Int>()
+    private val rankings = ConcurrentHashMap<Int, Ranking>()
     private var nextRankingToken = 0
     private val rankingComparator = object : DefaultPreloadManager.SimpleRankingDataComparator() {
         override fun compare(first: Int, second: Int): Int {
-            val firstDistance = registeredRanks[first]?.let { abs(it.toLong() - currentRank) } ?: Long.MAX_VALUE
-            val secondDistance = registeredRanks[second]?.let { abs(it.toLong() - currentRank) } ?: Long.MAX_VALUE
-            return firstDistance.compareTo(secondDistance)
+            return (rankings[first]?.order ?: Int.MAX_VALUE).compareTo(rankings[second]?.order ?: Int.MAX_VALUE)
         }
     }
 
@@ -112,18 +111,16 @@ internal class FeedPreloadManager(
         for ((identity, registration) in addedItemsByIdentity.toList()) {
             if (!wanted.containsKey(identity)) {
                 delegate.remove(registration.item)
-                registeredRanks.remove(registration.rankingToken)
+                rankings.remove(registration.rankingToken)
                 addedItemsByIdentity.remove(identity)
             }
         }
 
-        for (source in window) {
+        for ((order, source) in window.withIndex()) {
             val identity = source.requestIdentity
             val retained = addedItemsByIdentity[identity]
             if (retained != null) {
-                if (registeredRanks[retained.rankingToken] != source.rank) {
-                    registeredRanks[retained.rankingToken] = source.rank
-                }
+                rankings[retained.rankingToken] = Ranking(source.rank, order)
                 continue
             }
             if (identity in failedIdentities) {
@@ -140,7 +137,7 @@ internal class FeedPreloadManager(
             }
             val item = mediaSource.mediaItem
             val token = nextRankingToken++
-            registeredRanks[token] = source.rank
+            rankings[token] = Ranking(source.rank, order)
             delegate.add(mediaSource, token)
             addedItemsByIdentity[identity] = Registration(item, token)
         }
@@ -158,7 +155,7 @@ internal class FeedPreloadManager(
     fun reset() {
         delegate.reset()
         addedItemsByIdentity.clear()
-        registeredRanks.clear()
+        rankings.clear()
         failedIdentities.clear()
     }
 
@@ -168,7 +165,7 @@ internal class FeedPreloadManager(
     fun release() {
         delegate.release()
         addedItemsByIdentity.clear()
-        registeredRanks.clear()
+        rankings.clear()
     }
 
     private companion object {

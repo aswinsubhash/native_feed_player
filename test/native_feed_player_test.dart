@@ -1,10 +1,13 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:native_feed_player/native_feed_player.dart';
 import 'package:native_feed_player/native_feed_player_method_channel.dart';
 import 'package:native_feed_player/native_feed_player_platform_interface.dart';
+import 'package:native_feed_player/src/messages.g.dart'
+    show ReleaseReasonMessage;
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
 class FakeFeedPlayerPlatform
@@ -38,6 +41,7 @@ class FakeFeedPlayerPlatform
   Object? disposeControllerError;
   Object? audioPolicyError;
   Object? disposeError;
+  Object? playError;
   int nextControllerId = 1;
   int createControllerCalls = 0;
 
@@ -107,7 +111,9 @@ class FakeFeedPlayerPlatform
   }
 
   @override
-  Future<void> play(int controllerId) async {}
+  Future<void> play(int controllerId) async {
+    if (playError case final Object error) throw error;
+  }
 
   @override
   Future<void> pause(int controllerId) async {}
@@ -243,6 +249,182 @@ void main() {
       expect(config.audio.muted, isFalse);
       expect(config.cache.enabled, isTrue);
       expect(config.cache.maxBytes, 256 * 1024 * 1024);
+    });
+
+    test(
+      'snapshots mutable source collections before set and append',
+      () async {
+        final Map<String, String> headers = <String, String>{'X-Token': 'one'};
+        final List<String> origins = <String>['https://cdn.example.test'];
+        final FeedSource source = FeedSource(
+          id: 'snapshot',
+          uri: 'https://example.test/video.mp4',
+          headers: headers,
+          trustedHeaderOrigins: origins,
+        );
+        platform.setSourcesGate = Completer<void>();
+        final Future<void> setting = player.setSources(<FeedSource>[source]);
+        headers['X-Token'] = 'two';
+        origins.add('https://other.example.test');
+        platform.setSourcesGate!.complete();
+        await setting;
+        expect(player.sources.single.headers['X-Token'], 'one');
+        expect(
+          platform.setSourceCalls.last.single.trustedHeaderOrigins,
+          <String>['https://cdn.example.test'],
+        );
+        expect(
+          () => player.sources.single.headers['x'] = 'y',
+          throwsUnsupportedError,
+        );
+        expect(
+          () => player.sources.single.trustedHeaderOrigins.add('x'),
+          throwsUnsupportedError,
+        );
+
+        final Map<String, String> appendHeaders = <String, String>{
+          'X-Token': 'a',
+        };
+        final List<String> appendOrigins = <String>['https://cdn.example.test'];
+        platform.appendSourcesGate = Completer<void>();
+        final Future<void> appending = player.appendSources(<FeedSource>[
+          FeedSource(
+            id: 'appended',
+            uri: 'https://example.test/other.mp4',
+            headers: appendHeaders,
+            trustedHeaderOrigins: appendOrigins,
+          ),
+        ]);
+        appendHeaders['X-Token'] = 'b';
+        appendOrigins.clear();
+        platform.appendSourcesGate!.complete();
+        await appending;
+        expect(platform.appendCalls.last.$1.single.headers['X-Token'], 'a');
+        expect(player.sources.last.trustedHeaderOrigins, <String>[
+          'https://cdn.example.test',
+        ]);
+        expect(
+          () => platform.appendCalls.last.$1.single.headers['x'] = 'y',
+          throwsUnsupportedError,
+        );
+        final FeedController controller = await player.controllerFor(
+          'snapshot',
+        );
+        await player.setSources(<FeedSource>[source]);
+        expect(player.sources.single.headers['X-Token'], 'two');
+        expect(player.sources.single.trustedHeaderOrigins, hasLength(2));
+        expect(controller.isReleased, isTrue);
+      },
+    );
+
+    test('command release reconciles before a late native event', () async {
+      await player.setSources(<FeedSource>[_source('a')]);
+      final FeedController first = await player.controllerFor('a');
+      platform.playError = PlatformException(code: 'controller_released');
+      await expectLater(first.play(), throwsA(isA<ControllerReleasedError>()));
+      expect(await first.onReleased, ControllerReleaseReason.evicted);
+      final FeedController replacement = await player.controllerFor('a');
+      platform.releaseController.add(
+        ControllerReleaseEvent(
+          controllerId: first.controllerId,
+          reason: ControllerReleaseReason.evicted,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(await player.controllerFor('a'), same(replacement));
+      platform.playError = PlatformException(code: 'other');
+      await expectLater(replacement.play(), throwsA(isA<PlatformException>()));
+      expect(replacement.isReleased, isFalse);
+    });
+
+    test(
+      'source removal reconciles an early command failure as disposed',
+      () async {
+        await player.setSources(<FeedSource>[_source('a')]);
+        final FeedController controller = await player.controllerFor('a');
+        platform.setSourcesGate = Completer<void>();
+        final Future<void> removing = player.removeSources(<String>['a']);
+        await Future<void>.delayed(Duration.zero);
+        expect(platform.setSourceCalls, hasLength(2));
+        platform.playError = PlatformException(code: 'controller_released');
+        await expectLater(
+          controller.play(),
+          throwsA(
+            isA<ControllerReleasedError>().having(
+              (ControllerReleasedError error) => error.reason,
+              'reason',
+              ControllerReleaseReason.disposed,
+            ),
+          ),
+        );
+        expect(await controller.onReleased, ControllerReleaseReason.disposed);
+        platform.setSourcesGate!.complete();
+        await removing;
+        platform.releaseController.add(
+          ControllerReleaseEvent(
+            controllerId: controller.controllerId,
+            reason: ControllerReleaseReason.disposed,
+          ),
+        );
+      },
+    );
+
+    test(
+      'command failure uses the authoritative native release reason',
+      () async {
+        await player.setSources(<FeedSource>[_source('a')]);
+        final FeedController controller = await player.controllerFor('a');
+        platform.setSourcesGate = Completer<void>();
+        final Future<void> removing = player.removeSources(<String>['a']);
+        await Future<void>.delayed(Duration.zero);
+        expect(platform.setSourceCalls, hasLength(2));
+        platform.playError = PlatformException(
+          code: 'controller_released',
+          details: ReleaseReasonMessage.engineDetached,
+        );
+        await expectLater(
+          controller.play(),
+          throwsA(
+            isA<ControllerReleasedError>().having(
+              (ControllerReleasedError error) => error.reason,
+              'reason',
+              ControllerReleaseReason.engineDetached,
+            ),
+          ),
+        );
+        expect(
+          await controller.onReleased,
+          ControllerReleaseReason.engineDetached,
+        );
+        platform.setSourcesGate!.complete();
+        await removing;
+        expect(
+          controller.releaseReason,
+          ControllerReleaseReason.engineDetached,
+        );
+      },
+    );
+
+    test('failed source replacement clears pending disposal state', () async {
+      await player.setSources(<FeedSource>[_source('a')]);
+      final FeedController controller = await player.controllerFor('a');
+      platform.setSourcesError = StateError('failed');
+      await expectLater(
+        player.setSources(<FeedSource>[_source('b')]),
+        throwsStateError,
+      );
+      expect(controller.isReleased, isFalse);
+      platform.playError = PlatformException(code: 'controller_released');
+      await expectLater(
+        controller.play(),
+        throwsA(
+          isA<ControllerReleasedError>().having(
+            (ControllerReleasedError error) => error.reason,
+            'reason',
+            ControllerReleaseReason.evicted,
+          ),
+        ),
+      );
     });
 
     test('setSources registers the feed in order', () async {
@@ -612,6 +794,118 @@ void main() {
       expect(platform.createControllerCalls, 1);
     });
 
+    test(
+      'an eviction during creation retries without caching the stale ID',
+      () async {
+        await player.setSources(<FeedSource>[_source('a')]);
+        final Completer<int> gate = Completer<int>();
+        platform.createControllerGate = gate;
+        final Future<FeedController> creation = player.controllerFor('a');
+        await Future<void>.delayed(Duration.zero);
+        expect(platform.createControllerCalls, 1);
+        platform.releaseController.add(
+          const ControllerReleaseEvent(
+            controllerId: 42,
+            reason: ControllerReleaseReason.evicted,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        platform.createControllerGate = null;
+        gate.complete(42);
+        final FeedController controller = await creation;
+        expect(controller.controllerId, isNot(42));
+        expect(controller.isReleased, isFalse);
+        expect(await player.controllerFor('a'), same(controller));
+        expect(platform.createControllerCalls, 2);
+      },
+    );
+
+    test(
+      'a second early release fails creation without caching an ID',
+      () async {
+        await player.setSources(<FeedSource>[_source('a')]);
+        final Completer<int> first = Completer<int>();
+        final Completer<int> second = Completer<int>();
+        platform.createControllerGate = first;
+        final Future<FeedController> creation = player.controllerFor('a');
+        final Future<void> failure = expectLater(
+          creation,
+          throwsA(
+            isA<ControllerReleasedError>()
+                .having(
+                  (ControllerReleasedError error) => error.controllerId,
+                  'id',
+                  43,
+                )
+                .having(
+                  (ControllerReleasedError error) => error.reason,
+                  'reason',
+                  ControllerReleaseReason.evicted,
+                ),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        platform.releaseController.add(
+          const ControllerReleaseEvent(
+            controllerId: 42,
+            reason: ControllerReleaseReason.evicted,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        platform.createControllerGate = second;
+        first.complete(42);
+        await Future<void>.delayed(Duration.zero);
+        expect(platform.createControllerCalls, 2);
+        platform.releaseController.add(
+          const ControllerReleaseEvent(
+            controllerId: 43,
+            reason: ControllerReleaseReason.evicted,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        platform.createControllerGate = null;
+        second.complete(43);
+        await failure;
+        expect(player.activeControllers, isEmpty);
+        expect((await player.controllerFor('a')).isReleased, isFalse);
+      },
+    );
+
+    test('non-eviction release during creation is not retried', () async {
+      await player.setSources(<FeedSource>[_source('a')]);
+      final Completer<int> gate = Completer<int>();
+      platform.createControllerGate = gate;
+      final Future<FeedController> creation = player.controllerFor('a');
+      final Future<void> failure = expectLater(
+        creation,
+        throwsA(
+          isA<ControllerReleasedError>()
+              .having(
+                (ControllerReleasedError error) => error.controllerId,
+                'id',
+                44,
+              )
+              .having(
+                (ControllerReleasedError error) => error.reason,
+                'reason',
+                ControllerReleaseReason.engineDetached,
+              ),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      platform.releaseController.add(
+        const ControllerReleaseEvent(
+          controllerId: 44,
+          reason: ControllerReleaseReason.engineDetached,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      gate.complete(44);
+      await failure;
+      expect(platform.createControllerCalls, 1);
+      expect(player.activeControllers, isEmpty);
+    });
+
     test('failed controller creation does not populate the cache', () async {
       await player.setSources(<FeedSource>[_source('a')]);
       final Completer<int> creation = Completer<int>();
@@ -891,6 +1185,8 @@ void main() {
 
       expect(a.isReleased, isTrue);
       expect(b.isReleased, isTrue);
+      expect(a.releaseReason, ControllerReleaseReason.disposed);
+      expect(b.releaseReason, ControllerReleaseReason.disposed);
       expect(player.activeControllers, isEmpty);
     });
   });

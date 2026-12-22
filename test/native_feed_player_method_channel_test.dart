@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:native_feed_player/native_feed_player.dart';
 import 'package:native_feed_player/native_feed_player_method_channel.dart';
@@ -128,6 +129,37 @@ void main() {
     await metrics.close();
     await videoSizes.close();
     await lifecycle.close();
+  });
+
+  test('Pigeon error details preserve native release reasons', () async {
+    const BasicMessageChannel<Object?> channel = BasicMessageChannel<Object?>(
+      'dev.flutter.pigeon.native_feed_player.NativeFeedPlayerHostApi.play',
+      NativeFeedPlayerHostApi.pigeonChannelCodec,
+    );
+    final TestDefaultBinaryMessenger messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockDecodedMessageHandler<Object?>(
+      channel,
+      (_) async => <Object?>[
+        'controller_released',
+        'released',
+        ReleaseReasonMessage.engineDetached,
+      ],
+    );
+    try {
+      await expectLater(
+        NativeFeedPlayerHostApi().play(ControllerRequest(controllerId: 1)),
+        throwsA(
+          isA<PlatformException>().having(
+            (PlatformException error) => error.details,
+            'details',
+            ReleaseReasonMessage.engineDetached,
+          ),
+        ),
+      );
+    } finally {
+      messenger.setMockDecodedMessageHandler<Object?>(channel, null);
+    }
   });
 
   test('initialize forwards the whole config', () async {

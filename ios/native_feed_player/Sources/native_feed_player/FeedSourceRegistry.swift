@@ -61,10 +61,11 @@ final class FeedSourceRegistry {
   var count: Int { sourcesById.count }
 
   func replaceAll(_ sources: [RegisteredSource]) {
+    let previousVisibleId = visibleSourceId
     sourcesById.removeAll()
-    direction = .unknown
     append(sources)
-    if let visibleSourceId, sourcesById[visibleSourceId] == nil {
+    if previousVisibleId.flatMap({ sourcesById[$0] }) == nil {
+      direction = .unknown
       self.visibleSourceId = lowestRankedId()
     }
   }
@@ -144,8 +145,7 @@ final class FeedSourceRegistry {
       return []
     }
 
-    let forwardBudget = direction == .backward ? behind : ahead
-    let backwardBudget = direction == .backward ? ahead : behind
+    let (forwardBudget, backwardBudget) = windowBudgets(ahead: ahead, behind: behind)
     let scaledForward = scaleBudget(forwardBudget, scale)
     let scaledBackward = scaleBudget(backwardBudget, scale)
 
@@ -168,12 +168,16 @@ final class FeedSourceRegistry {
         let rhsDistance = distance(rhs.rank, visible)
         // Use rank as a deterministic tie-breaker.
         if lhsDistance != rhsDistance { return lhsDistance < rhsDistance }
-        if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+        if lhs.rank != rhs.rank { return direction == .backward ? lhs.rank < rhs.rank : lhs.rank > rhs.rank }
         if lhs.id == visibleSourceId { return rhs.id != visibleSourceId }
         if rhs.id == visibleSourceId { return false }
         return lhs.id < rhs.id
       }
       .filter { source in seenIdentities.insert(source.cacheIdentity).inserted }
+  }
+
+  func windowBudgets(ahead: Int, behind: Int) -> (forward: Int, backward: Int) {
+    direction == .backward ? (behind, ahead) : (ahead, behind)
   }
 
   /// Keeps at least the visible item in the window while scaling down.
