@@ -1503,6 +1503,35 @@ final class AVPlayerManagerSessionTests: XCTestCase {
     XCTAssertTrue(activations.last?.1.contains(.notifyOthersOnDeactivation) == true)
   }
 
+  func testDisposingAudibleManagersRestoresTheRemainingSharedAudioPolicy() {
+    let session = AVAudioSession.sharedInstance()
+    defer { try? session.setCategory(.playback, mode: .moviePlayback, options: []) }
+    var activations: [Bool] = []
+    let audioSession = SharedAudioSession { active, _ in activations.append(active) }
+    let muted = makeManager(audioSession: audioSession)
+    let mixing = makeManager(audioSession: audioSession)
+    let exclusive = makeManager(audioSession: audioSession)
+
+    mixing.initialize(config: config(muted: false))
+    exclusive.initialize(config: config(muted: false, handleAudioFocus: true))
+    muted.initialize(config: config(muted: true))
+    XCTAssertEqual(session.category, .playback)
+    XCTAssertFalse(session.categoryOptions.contains(.mixWithOthers))
+
+    exclusive.disposeAll()
+    XCTAssertEqual(session.category, .playback)
+    XCTAssertTrue(session.categoryOptions.contains(.mixWithOthers))
+
+    mixing.disposeAll()
+    XCTAssertEqual(session.category, .ambient)
+    XCTAssertEqual(session.mode, .default)
+    XCTAssertTrue(session.categoryOptions.contains(.mixWithOthers))
+    XCTAssertEqual(activations, [true])
+
+    muted.disposeAll()
+    XCTAssertEqual(activations, [true, false])
+  }
+
   func testHostOwnedAudioSessionIsNeverActivatedOrDeactivated() {
     var activations: [Bool] = []
     let manager = makeManager(audioSession: SharedAudioSession { active, _ in activations.append(active) })

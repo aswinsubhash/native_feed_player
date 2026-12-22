@@ -69,10 +69,25 @@ struct AdaptivePreloadPolicy {
   }
 }
 
-/// Shares one audio-session activation between managers: the first claim
-/// activates the session and the last release deactivates it.
+/// Coordinates activation and audio policy for the app-wide audio session.
 final class SharedAudioSession {
   typealias SetActive = (Bool, AVAudioSession.SetActiveOptions) throws -> Void
+
+  enum Policy: Int {
+    case ambient
+    case mixingPlayback
+    case exclusivePlayback
+
+    func apply() throws {
+      let session = AVAudioSession.sharedInstance()
+      let category: AVAudioSession.Category = self == .ambient ? .ambient : .playback
+      let mode: AVAudioSession.Mode = self == .ambient ? .default : .moviePlayback
+      let options: AVAudioSession.CategoryOptions = self == .exclusivePlayback ? [] : [.mixWithOthers]
+      if session.category != category || session.mode != mode || session.categoryOptions != options {
+        try session.setCategory(category, mode: mode, options: options)
+      }
+    }
+  }
 
   static let shared = SharedAudioSession {
     try AVAudioSession.sharedInstance().setActive($0, options: $1)
@@ -80,25 +95,38 @@ final class SharedAudioSession {
 
   private let setActive: SetActive
   private let lock = NSLock()
-  private var owners = 0
+  private var policies: [ObjectIdentifier: Policy] = [:]
+
+  private var effectivePolicy: Policy? {
+    policies.values.max { $0.rawValue < $1.rawValue }
+  }
 
   init(setActive: @escaping SetActive) {
     self.setActive = setActive
   }
 
-  func claim() throws {
+  func claim(owner: ObjectIdentifier, policy: Policy) throws {
     try lock.withLock {
-      if owners == 0 {
-        try setActive(true, [])
+      let needsActivation = policies.isEmpty
+      let previous = policies.updateValue(policy, forKey: owner)
+      do {
+        try effectivePolicy?.apply()
+        if needsActivation {
+          try setActive(true, [])
+        }
+      } catch {
+        policies[owner] = previous
+        throw error
       }
-      owners += 1
     }
   }
 
-  func release() {
+  func release(owner: ObjectIdentifier) {
     lock.withLock {
-      owners -= 1
-      if owners == 0 {
+      guard policies.removeValue(forKey: owner) != nil else { return }
+      if let effectivePolicy {
+        try? effectivePolicy.apply()
+      } else {
         try? setActive(false, [.notifyOthersOnDeactivation])
       }
     }
@@ -867,41 +895,11 @@ final class AVPlayerManager {
     guard manageAudioSession else {
       return
     }
-    let session = AVAudioSession.sharedInstance()
+    let policy: SharedAudioSession.Policy = !hasAudibleOutput ? .ambient
+      : handleAudioFocus ? .exclusivePlayback : .mixingPlayback
     do {
-      // While manageAudioSession is on the plugin owns category, mode, and
-      // options, so compare against exactly what it would set. AVFoundation
-      // reports back the options it was given, so the comparison is stable
-      // and skips redundant setCategory calls.
-      if !hasAudibleOutput {
-        // Preserve external audio while muted. .moviePlayback is only valid
-        // with .playback, so the ambient path uses the default mode.
-        if session.category != .ambient || session.mode != .default
-          || session.categoryOptions != [.mixWithOthers]
-        {
-          try session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
-        }
-      } else if handleAudioFocus {
-        if session.category != .playback || session.mode != .moviePlayback
-          || !session.categoryOptions.isEmpty
-        {
-          try session.setCategory(.playback, mode: .moviePlayback)
-        }
-      } else {
-        if session.category != .playback || session.mode != .moviePlayback
-          || session.categoryOptions != [.mixWithOthers]
-        {
-          try session.setCategory(
-            .playback,
-            mode: .moviePlayback,
-            options: [.mixWithOthers]
-          )
-        }
-      }
-      if !audioSessionActivated {
-        try audioSession.claim()
-        audioSessionActivated = true
-      }
+      try audioSession.claim(owner: ObjectIdentifier(self), policy: policy)
+      audioSessionActivated = true
     } catch {
       // Audio-session failure does not stop playback.
     }
@@ -910,7 +908,7 @@ final class AVPlayerManager {
   private func deactivateAudioSession() {
     guard manageAudioSession, audioSessionActivated else { return }
     audioSessionActivated = false
-    audioSession.release()
+    audioSession.release(owner: ObjectIdentifier(self))
   }
 
   // MARK: - App lifecycle
