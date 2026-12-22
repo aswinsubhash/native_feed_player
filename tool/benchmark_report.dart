@@ -171,6 +171,7 @@ String _buildReport({
   const Map<String, int> minimumSamples = <String, int>{
     'fast_fling': 2,
     'pause_resume': 1,
+    'loop_stability': 1,
     'network_recovery': 1,
   };
   const List<String> renderModes = <String>['platformView', 'texture'];

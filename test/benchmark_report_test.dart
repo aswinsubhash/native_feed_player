@@ -30,6 +30,7 @@ List<String> _completeRun({Map<String, Object?>? firstPayload}) => <String>[
   for (final String scenario in <String>[
     'fast_fling',
     'pause_resume',
+    'loop_stability',
     'network_recovery',
   ])
     for (final String mode in <String>['platformView', 'texture'])
@@ -81,6 +82,8 @@ void main() {
         '| fast_fling | platformView | 12.35 | 10 | 8 | 5 | 120 | 260 | 2 | 7 |',
       ),
     );
+    expect(out, contains('| loop_stability | platformView |'));
+    expect(out, contains('| loop_stability | texture |'));
     expect(out, contains('| network_recovery | texture |'));
     expect(out, isNot(contains('maxDroppedFramesEstimate')));
   });
@@ -255,7 +258,7 @@ void main() {
     );
   });
 
-  for (int index = 0; index < 6; index += 1) {
+  for (int index = 0; index < _completeRun().length; index += 1) {
     test('rejects absent rendered data in required summary $index', () {
       final List<String> lines = _completeRun();
       lines[index] = lines[index].replaceFirst(

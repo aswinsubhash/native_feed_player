@@ -10,7 +10,8 @@ From the `example/` directory of this repository:
 flutter test integration_test/plugin_integration_test.dart -d <device-id> | tee benchmark_<device-id>.log
 ```
 
-The integration tests emit structured lines like:
+One full run emits four scenarios for each render mode. Keep all eight
+summaries in the same log. The integration tests emit structured lines like:
 
 `NFP_BENCHMARK_SUMMARY {"scenario":"fast_fling", ...}`
 
@@ -23,7 +24,7 @@ dart run tool/benchmark_report.dart \
   --log example/benchmark_<device-id>.log \
   --device "<device name>" \
   --os "<os version>" \
-  --variant "release" \
+  --variant "debug" \
   --out doc/device-matrix/<device-id>.md
 ```
 
@@ -38,5 +39,6 @@ Start from:
 Then paste each per-device summary table and mark pass/fail for:
 
 - fast fling churn
-- pause/resume app
+- playback pause/resume
+- loop stability
 - network loss/recovery
