@@ -2317,6 +2317,46 @@ final class CacheRegressionTests: XCTestCase {
     }
   }
 
+  func testFullResponseToConditionalRangeRequiresMatchingValidator() throws {
+    let uri = "https://example.invalid/conditional-range.mp4"
+    let url = try XCTUnwrap(URL(string: uri))
+    let transfer = CachingResourceLoader.Transfer(
+      identity: uri, requestIdentity: uri, originalURL: url,
+      policy: SourceRequestPolicy(sourceURI: uri, headers: [:], trustedOrigins: []), client: nil
+    )
+    try loaderQueue.sync {
+      let first = try XCTUnwrap(HTTPURLResponse(
+        url: url, statusCode: 206, httpVersion: "HTTP/1.1",
+        headerFields: ["Content-Range": "bytes 0-9/20", "ETag": "\"original\""]
+      ))
+      let initial = CachingResourceLoader.Fetch(
+        task: URLSession.shared.dataTask(with: url), start: 0, requestedEnd: 9, isFill: false
+      )
+      _ = try loader.accept(first, for: initial, in: transfer)
+
+      var request = URLRequest(url: url)
+      request.setValue("bytes=10-19", forHTTPHeaderField: "Range")
+      request.setValue(transfer.validator, forHTTPHeaderField: "If-Range")
+      let fetch = CachingResourceLoader.Fetch(
+        task: URLSession.shared.dataTask(with: request), start: 10, requestedEnd: 19, isFill: false
+      )
+      let replacement = try XCTUnwrap(HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+        headerFields: ["Content-Length": "20", "Last-Modified": "Thu, 10 Dec 2026 12:00:00 GMT"]
+      ))
+      XCTAssertThrowsError(try loader.accept(replacement, for: fetch, in: transfer)) { error in
+        XCTAssertEqual((error as NSError).code, CachingResourceLoader.ErrorCode.representationChanged.rawValue)
+      }
+
+      let unchanged = try XCTUnwrap(HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+        headerFields: ["Content-Length": "20", "ETag": "\"original\""]
+      ))
+      _ = try loader.accept(unchanged, for: fetch, in: transfer)
+      XCTAssertEqual(fetch.discardUntil, 10)
+    }
+  }
+
   func testErrorPageValidatorDoesNotTurnOptionalHTTPFailureIntoRepresentationChange() throws {
     let uri = "https://example.invalid/fill-response.mp4"
     let prepared = try XCTUnwrap(loader.prepareURL(for: uri, headers: [:]))

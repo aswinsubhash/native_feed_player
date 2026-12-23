@@ -1170,7 +1170,14 @@ extension CachingResourceLoader: URLSessionDataDelegate {
       } else {
         changed = false
       }
-      if changed {
+      // A full response to If-Range can be a replacement, not a continuation.
+      let conditionalReplacement: Bool
+      if status == 200, let sent = fetch.task.originalRequest?.value(forHTTPHeaderField: "If-Range") {
+        conditionalReplacement = sent == transfer.etag ? etag != sent : lastModified != sent
+      } else {
+        conditionalReplacement = false
+      }
+      if changed || conditionalReplacement {
         throw Self.error(.representationChanged, "Media changed on the server during playback.")
       }
     }
