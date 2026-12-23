@@ -91,6 +91,7 @@ class FeedPlayer {
         _config = config;
         _initialized = true;
       } catch (_) {
+        _session.owner = null;
         _invalidateSession();
         rethrow;
       }

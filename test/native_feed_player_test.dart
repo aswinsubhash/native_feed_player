@@ -779,6 +779,16 @@ void main() {
       expect(() => player.setSources(<FeedSource>[]), throwsStateError);
     });
 
+    test('failed takeover leaves no session owner', () async {
+      final FeedPlayer replacement = FeedPlayer(platform: platform);
+      addTearDown(replacement.dispose);
+      platform.initializeError = StateError('initialize failed');
+
+      await expectLater(replacement.initialize(), throwsStateError);
+
+      await player.clearMediaCache();
+    });
+
     test('overlapping controller requests share one creation', () async {
       await player.setSources(<FeedSource>[_source('a')]);
       platform.createControllerGate = Completer<int>();
