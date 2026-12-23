@@ -340,37 +340,46 @@ internal object MediaCache {
         )
     }
 
+    /**
+     * Removes cached entries, reopening the directory when no cache is live.
+     * Disk work holds only [directoryLock], so main-thread callers never wait
+     * for it on this object's monitor.
+     */
     fun evictCachedMedia(context: Context, identities: Set<String>?, isCurrent: () -> Boolean = { true }) {
         if (identities != null && identities.isEmpty()) return
         synchronized(directoryLock) {
-            synchronized(this) {
-                if (!isCurrent()) return
-                val current = cache
-                if (current != null) {
-                    removeCachedMedia(current, identities)
-                    return
-                }
-                val appContext = context.applicationContext
-                val dir = File(appContext.cacheDir, CACHE_DIRECTORY)
-                if (!dir.exists()) return
-                val provider = StandaloneDatabaseProvider(appContext)
+            if (!isCurrent()) return
+            val live = activeCache()
+            if (live != null) {
                 try {
-                    val temporary = SimpleCache(dir, NoOpCacheEvictor(), provider)
-                    try {
-                        temporary.checkInitialization()
-                        if (isCurrent()) removeCachedMedia(temporary, identities)
-                    } finally {
-                        temporary.release()
-                    }
-                } finally {
-                    provider.close()
+                    removeCachedMedia(live, identities, isCurrent)
+                    return
+                } catch (error: IllegalStateException) {
+                    // A released cache rejects removals; finish on the directory.
+                    if (activeCache() === live) throw error
                 }
+            }
+            val appContext = context.applicationContext
+            val dir = File(appContext.cacheDir, CACHE_DIRECTORY)
+            if (!dir.exists()) return
+            val provider = StandaloneDatabaseProvider(appContext)
+            try {
+                val temporary = SimpleCache(dir, NoOpCacheEvictor(), provider)
+                try {
+                    temporary.checkInitialization()
+                    removeCachedMedia(temporary, identities, isCurrent)
+                } finally {
+                    temporary.release()
+                }
+            } finally {
+                provider.close()
             }
         }
     }
 
-    private fun removeCachedMedia(store: SimpleCache, identities: Set<String>?) {
+    private fun removeCachedMedia(store: SimpleCache, identities: Set<String>?, isCurrent: () -> Boolean) {
         for (key in store.keys.toList()) {
+            if (!isCurrent()) return
             if (identities == null || key.substringBefore('/') in identities) {
                 store.removeResource(key)
             }

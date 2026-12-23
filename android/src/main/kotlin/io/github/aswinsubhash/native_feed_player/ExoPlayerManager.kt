@@ -665,11 +665,10 @@ internal class ExoPlayerManager(
 
         val (keepAhead, keepBehind) = if (forceAggressive) 0 to 0
             else registry.windowBudgets(preloadAhead, preloadBehind)
-        val visibleRank = registry.visibleRank() ?: return
+        if (registry.visibleRank() == null) return
 
         val toEvict = managedPlayers.filterValues { managed ->
-            val rank = registry.source(managed.sourceId)?.rank
-            val outsideWindow = rank == null || (rank - visibleRank) !in -keepBehind..keepAhead
+            val outsideWindow = registry.isOutsideWindow(managed.sourceId, keepAhead, keepBehind)
             // Defer eviction until the next visibility generation.
             val measurable = forceAggressive ||
                 managed.createdAtVisibleGeneration != visibleGeneration

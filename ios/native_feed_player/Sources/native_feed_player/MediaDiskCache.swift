@@ -108,18 +108,14 @@ final class MediaDiskCache {
     let identity: String
     fileprivate let id = UUID()
     fileprivate let clientId: UUID
-    fileprivate let epoch: Int
-    fileprivate let identityEpoch: Int
+    /// Set on the cache queue when an eviction covers this download.
+    fileprivate var evicted = false
 
-    fileprivate init(
-      url: URL, bytes: Int64, identity: String, clientId: UUID, epoch: Int, identityEpoch: Int
-    ) {
+    fileprivate init(url: URL, bytes: Int64, identity: String, clientId: UUID) {
       self.url = url
       self.bytes = bytes
       self.identity = identity
       self.clientId = clientId
-      self.epoch = epoch
-      self.identityEpoch = identityEpoch
     }
   }
 
@@ -170,8 +166,6 @@ final class MediaDiskCache {
   private var reservations: [UUID: Reservation] = [:]
   private var pins: [String: PinnedFile] = [:]
   private var retiredBytes: Int64 = 0
-  private var evictionEpoch = 0
-  private var identityEpochs: [String: Int] = [:]
   private var indexLoaded = false
   /// Pending LRU-stamp writes, coalesced onto one delayed barrier.
   private var indexWritePending = false
@@ -401,10 +395,7 @@ final class MediaDiskCache {
       guard fileManager.createFile(atPath: url.path, contents: nil) else {
         return nil
       }
-      let reservation = Reservation(
-        url: url, bytes: bytes, identity: identity, clientId: client.id,
-        epoch: evictionEpoch, identityEpoch: identityEpochs[identity, default: 0]
-      )
+      let reservation = Reservation(url: url, bytes: bytes, identity: identity, clientId: client.id)
       reservations[reservation.id] = reservation
       return reservation
     }
@@ -434,8 +425,7 @@ final class MediaDiskCache {
       let client = self.stateLock.withLock { self.clients[reservation.clientId] }
       let size = (try? self.fileManager.attributesOfItem(atPath: reservation.url.path))?[.size] as? Int64
       guard let client, self.isLive(client),
-        reservation.epoch == self.evictionEpoch,
-        reservation.identityEpoch == self.identityEpochs[identity, default: 0],
+        !reservation.evicted,
         size == reservation.bytes
       else {
         try? self.fileManager.removeItem(at: reservation.url)
@@ -532,8 +522,10 @@ final class MediaDiskCache {
   func evict(identities: Set<String>, completion: @escaping () -> Void) {
     queue.async(flags: .barrier) {
       self.ensureIndexLoadedLocked()
+      for reservation in self.reservations.values where identities.contains(reservation.identity) {
+        reservation.evicted = true
+      }
       for identity in identities {
-        self.identityEpochs[identity, default: 0] += 1
         if self.entries[identity] != nil {
           self.removeEntryLocked(key: identity)
         }
@@ -546,7 +538,9 @@ final class MediaDiskCache {
   func evictAll(completion: @escaping () -> Void) {
     queue.async(flags: .barrier) {
       self.ensureIndexLoadedLocked()
-      self.evictionEpoch += 1
+      for reservation in self.reservations.values {
+        reservation.evicted = true
+      }
       for key in Array(self.entries.keys) {
         self.removeEntryLocked(key: key)
       }

@@ -117,8 +117,13 @@ class _MyAppState extends State<MyApp> {
     _controllers.remove(sourceId);
 
     final FeedController controller = await _player.controllerFor(sourceId);
-    if (mounted && token == _activationToken) {
-      _controllers[sourceId] = controller;
+    if (!mounted) {
+      return controller;
+    }
+    _controllers[sourceId] = controller;
+    if (token != _activationToken) {
+      // A newer activation may have finished its cleanup already.
+      await _disposeControllersOutside(_windowIndexes(_visibleIndex));
     }
     return controller;
   }

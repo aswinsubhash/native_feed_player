@@ -349,7 +349,12 @@ internal class FeedSourceRegistryTest {
         ))
         registry.setVisible("max")
         assertEquals(listOf("max", "neighbor"), registry.preloadWindow(2, 2).map { it.id })
+        assertEquals(Int.MAX_VALUE, registry.distanceFromVisible("min"))
+        assertTrue(registry.isOutsideWindow("min", ahead = 2, behind = 2))
+        assertFalse(registry.isOutsideWindow("neighbor", ahead = 0, behind = 1))
+        assertTrue(registry.isOutsideWindow("neighbor", ahead = 1, behind = 0))
         registry.setVisible("min")
+        assertTrue(registry.isOutsideWindow("max", ahead = 2, behind = 2))
         assertEquals(listOf("min"), registry.preloadWindow(2, 2).map { it.id })
     }
 

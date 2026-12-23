@@ -9,6 +9,7 @@
 - Restore the remaining `NativeVideoView` when another view of the same controller closes, and attach the next controller even when detaching the previous one fails.
 - Release the playback session when `FeedPlayer.initialize` fails, so another player can take over.
 - Run Android cache eviction queued ahead of cache opening instead of timing out.
+- Keep Android cache eviction from blocking the main thread while it removes files.
 - Document that `evictCachedMedia` leaves entries stored under earlier credentials; use `clearMediaCache` on logout.
 
 ## 0.1.0-beta.1

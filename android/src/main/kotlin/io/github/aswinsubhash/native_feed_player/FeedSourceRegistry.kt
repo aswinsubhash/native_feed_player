@@ -110,7 +110,14 @@ internal class FeedSourceRegistry {
     fun distanceFromVisible(id: String): Int? {
         val rank = sourcesById[id]?.rank ?: return null
         val visibleRank = visibleRank() ?: return null
-        return abs(rank - visibleRank)
+        return abs(rank.toLong() - visibleRank).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    /** Whether the source is unknown or beyond the given feed positions. */
+    fun isOutsideWindow(id: String, ahead: Int, behind: Int): Boolean {
+        val rank = sourcesById[id]?.rank ?: return true
+        val visibleRank = visibleRank() ?: return true
+        return rank.toLong() - visibleRank !in -behind.toLong()..ahead.toLong()
     }
 
     /**

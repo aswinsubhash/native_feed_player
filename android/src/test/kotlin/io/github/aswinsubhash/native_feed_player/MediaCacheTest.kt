@@ -280,6 +280,45 @@ internal class MediaCacheTest {
     }
 
     @Test
+    fun evictionNeverHoldsTheCacheMonitorDuringDiskWork() {
+        val other = Executors.newSingleThreadExecutor()
+        try {
+            for (live in listOf(true, false)) {
+                MediaCache.configure(context, 1024L * 1024, Runnable::run)
+                cacheBytes(CacheIdentity.cacheKey(source(), source().uri), byteArrayOf(1, 2, 3))
+                if (!live) MediaCache.teardown()
+                var checks = 0
+                MediaCache.evictCachedMedia(context, null) {
+                    checks += 1
+                    other.submit { MediaCache.usageBytes() }.get(5, TimeUnit.SECONDS)
+                    true
+                }
+                assertTrue(checks > 1, "currency is checked again before removing entries")
+                MediaCache.configure(context, 1024L * 1024, Runnable::run)
+                assertEquals(0L, MediaCache.usageBytes())
+            }
+        } finally {
+            other.shutdownNow()
+        }
+    }
+
+    @Test
+    fun teardownDuringEvictionStillClearsTheDirectory() {
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
+        val other = source().copy(id = "other", cacheKey = "other")
+        cacheBytes(CacheIdentity.cacheKey(source(), source().uri), byteArrayOf(1, 2, 3))
+        cacheBytes(CacheIdentity.cacheKey(other, other.uri), byteArrayOf(4, 5, 6))
+        var checks = 0
+        MediaCache.evictCachedMedia(context, null) {
+            checks += 1
+            if (checks == 2) MediaCache.teardown()
+            true
+        }
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
+        assertEquals(0L, MediaCache.usageBytes())
+    }
+
+    @Test
     fun failedInternalCacheInitializationIsNotPublishedAndCanRetry() {
         val impossible = java.io.File.createTempFile("unavailable", "cache", context.cacheDir)
         val invalid = java.io.File(impossible, "child")

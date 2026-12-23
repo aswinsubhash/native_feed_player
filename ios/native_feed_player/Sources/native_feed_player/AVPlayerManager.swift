@@ -1402,8 +1402,8 @@ final class AVPlayerManager {
       let rank = registry.source(id: managed.sourceId)?.rank
       let outsideWindow: Bool
       if let rank {
-        let delta = rank - visibleRank
-        outsideWindow = delta < -keepBehind || delta > keepAhead
+        let distance = registry.distanceFromVisible(id: managed.sourceId) ?? .max
+        outsideWindow = distance > (rank < visibleRank ? keepBehind : keepAhead)
       } else {
         outsideWindow = true
       }
