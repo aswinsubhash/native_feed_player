@@ -3029,6 +3029,7 @@ private final class MediaStubProtocol: URLProtocol {
     var beforeFirstResponse: (() -> Void)?
     var maxRangeBytes: Int64?
     var rangeTotalKnown = true
+    var reportsUnsatisfiedRangeTotal = true
   }
 
   private static let lock = NSLock()
@@ -3069,7 +3070,9 @@ private final class MediaStubProtocol: URLProtocol {
       }
       status = 206
       if start >= total {
-        headers["Content-Range"] = "bytes */\(total)"
+        if behavior.reportsUnsatisfiedRangeTotal {
+          headers["Content-Range"] = "bytes */\(total)"
+        }
         let response = HTTPURLResponse(url: request.url!, statusCode: 416, httpVersion: "HTTP/1.1", headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocolDidFinishLoading(self)
@@ -3390,6 +3393,19 @@ final class StreamingLoaderTests: XCTestCase {
     let ranges = MediaStubProtocol.requests.compactMap { $0.value(forHTTPHeaderField: "Range") }
     XCTAssertTrue(ranges.contains("bytes=1024-3071"))
     XCTAssertTrue(ranges.contains("bytes=\(fixture.count)-\(fixture.count + 2047)"))
+  }
+
+  func testUnknownTotalPlaysWhenEOFResponseOmitsContentRange() {
+    makeLoader(limits: .init(chunkSize: 1024, fetchSize: 2048, perResourceBytes: 64 * 1024, totalBufferBytes: 128 * 1024))
+    MediaStubProtocol.reset(.init(
+      payload: fixture, maxRangeBytes: 1024, rangeTotalKnown: false, reportsUnsatisfiedRangeTotal: false
+    ))
+
+    XCTAssertTrue(play(client: nil).advanced)
+    XCTAssertTrue(failures.isEmpty, "\(failures)")
+    XCTAssertTrue(MediaStubProtocol.requests.contains {
+      $0.value(forHTTPHeaderField: "Range") == "bytes=\(fixture.count)-\(fixture.count + 2047)"
+    })
   }
 
   func testRepresentationChangeMidStreamIsDetected() {

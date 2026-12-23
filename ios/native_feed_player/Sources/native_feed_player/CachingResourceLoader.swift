@@ -1209,9 +1209,18 @@ extension CachingResourceLoader: URLSessionDataDelegate {
       fetch.expectedEnd = total
       fetch.sequential = true
     case 416:
-      guard let total = Self.parseContentRange(http?.value(forHTTPHeaderField: "Content-Range"))?.total,
-        fetch.start >= total
-      else {
+      let total: Int64
+      if let header = http?.value(forHTTPHeaderField: "Content-Range"),
+        let range = Self.parseContentRange(header), range.start == nil,
+        let reportedTotal = range.total, fetch.start >= reportedTotal
+      {
+        total = reportedTotal
+      } else if http?.value(forHTTPHeaderField: "Content-Range") == nil,
+        transfer.contentLength == nil, fetch.requestedEnd != nil,
+        transfer.buffer.contiguousEnd(from: 0) == fetch.start
+      {
+        total = fetch.start
+      } else {
         throw Self.error(.protocolViolation, "Media server rejected a range inside the resource.")
       }
       try setLength(total, of: transfer)
