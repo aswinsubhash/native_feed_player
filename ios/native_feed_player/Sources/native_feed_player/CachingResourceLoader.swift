@@ -1171,9 +1171,6 @@ extension CachingResourceLoader: URLSessionDataDelegate {
       }
       if let total = range.total {
         try setLength(total, of: transfer)
-      } else if let requestedEnd = fetch.requestedEnd, end < requestedEnd {
-        // A short range with unknown total ends at EOF.
-        try setLength(end + 1, of: transfer)
       }
       transfer.rangesSupported = true
       fetch.position = start

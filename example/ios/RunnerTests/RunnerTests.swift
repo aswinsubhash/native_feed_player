@@ -2945,6 +2945,8 @@ private final class MediaStubProtocol: URLProtocol {
     var etags: [String]?
     var contentRangeShift: Int64 = 0
     var beforeFirstResponse: (() -> Void)?
+    var maxRangeBytes: Int64?
+    var rangeTotalKnown = true
   }
 
   private static let lock = NSLock()
@@ -2980,6 +2982,9 @@ private final class MediaStubProtocol: URLProtocol {
       let bounds = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
       start = Int64(bounds[0]) ?? 0
       end = bounds.count > 1 && !bounds[1].isEmpty ? min(Int64(bounds[1]) ?? end, total - 1) : total - 1
+      if let limit = behavior.maxRangeBytes {
+        end = min(end, start + limit - 1)
+      }
       status = 206
       if start >= total {
         headers["Content-Range"] = "bytes */\(total)"
@@ -2989,7 +2994,7 @@ private final class MediaStubProtocol: URLProtocol {
         return
       }
       headers["Content-Range"] =
-        "bytes \(start + behavior.contentRangeShift)-\(end + behavior.contentRangeShift)/\(total)"
+        "bytes \(start + behavior.contentRangeShift)-\(end + behavior.contentRangeShift)/\(behavior.rangeTotalKnown ? String(total) : "*")"
     }
     if let etags = behavior.etags {
       headers["ETag"] = etags[min(index, etags.count - 1)]
@@ -3292,6 +3297,17 @@ final class StreamingLoaderTests: XCTestCase {
     XCTAssertFalse(play(client: nil, timeout: 5).ready)
     waitForFailure()
     XCTAssertEqual(failures.first?.code, CachingResourceLoader.ErrorCode.protocolViolation.rawValue)
+  }
+
+  func testShortPartialResponsesWithUnknownTotalContinueUntilEOF() {
+    makeLoader(limits: .init(chunkSize: 1024, fetchSize: 2048, perResourceBytes: 64 * 1024, totalBufferBytes: 128 * 1024))
+    MediaStubProtocol.reset(.init(payload: fixture, maxRangeBytes: 1024, rangeTotalKnown: false))
+
+    XCTAssertTrue(play(client: nil).advanced)
+    XCTAssertTrue(failures.isEmpty, "\(failures)")
+    let ranges = MediaStubProtocol.requests.compactMap { $0.value(forHTTPHeaderField: "Range") }
+    XCTAssertTrue(ranges.contains("bytes=1024-3071"))
+    XCTAssertTrue(ranges.contains("bytes=\(fixture.count)-\(fixture.count + 2047)"))
   }
 
   func testRepresentationChangeMidStreamIsDetected() {
