@@ -363,6 +363,42 @@ void main() {
     expect(platform.detachedTextureControllerIds, hasLength(detachments + 1));
   });
 
+  testWidgets('disposing a replacement restores the previous output', (
+    WidgetTester tester,
+  ) async {
+    final FeedController controller = await player.controllerFor('a');
+    Widget scene({required bool replacement}) => MaterialApp(
+      home: Stack(
+        children: <Widget>[
+          NativeVideoView(
+            controller: controller,
+            renderMode: RenderMode.texture,
+          ),
+          if (replacement)
+            NativeVideoView(
+              controller: controller,
+              renderMode: RenderMode.texture,
+            ),
+        ],
+      ),
+    );
+
+    await tester.pumpWidget(scene(replacement: false));
+    await tester.pumpWidget(scene(replacement: true));
+    await tester.pump();
+    expect(platform.attachedTextureControllerIds, hasLength(2));
+
+    await tester.pumpWidget(scene(replacement: false));
+    await tester.pumpAndSettle();
+    expect(platform.attachmentOperations, <String>[
+      'attachTexture:${controller.controllerId}',
+      'attachTexture:${controller.controllerId}',
+      'detachTexture:${controller.controllerId}',
+      'attachTexture:${controller.controllerId}',
+    ]);
+    expect(find.byType(Texture), findsOneWidget);
+  });
+
   testWidgets(
     'replacement widgets serialize in-flight controller attachments',
     (WidgetTester tester) async {

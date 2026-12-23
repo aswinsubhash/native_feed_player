@@ -238,8 +238,6 @@ class _NativeVideoViewState extends State<NativeVideoView> {
         (mode == RenderMode.texture || _attachedViewId == viewId);
     if (!attachmentMatches || controller.isReleased) {
       await _detachCurrent();
-    } else {
-      return;
     }
 
     if (!_isCurrent(generation, controller, mode, viewId)) {
@@ -255,6 +253,11 @@ class _NativeVideoViewState extends State<NativeVideoView> {
       if (!_isCurrent(generation, controller, mode, viewId)) {
         return;
       }
+      if (attachmentMatches && binding.owner != null) {
+        // This view is already attached or waiting for the current owner
+        // to release its output.
+        return;
+      }
       final RenderMode? previousMode = binding.mode;
       if (binding.owner != null &&
           previousMode != null &&
@@ -264,32 +267,46 @@ class _NativeVideoViewState extends State<NativeVideoView> {
         binding.mode = null;
       }
       if (!_isCurrent(generation, controller, mode, viewId)) {
+        binding.restoreIfVacant();
         return;
       }
-      int? textureId;
-      if (mode == RenderMode.texture) {
-        textureId = await controller.platform.attachTexture(
-          controller.controllerId,
-        );
-      } else {
-        await controller.platform.attachView(
-          controllerId: controller.controllerId,
-          viewId: viewId!,
-        );
-      }
-      binding.owner = _outputOwner;
-      binding.mode = mode;
-      if (!_isCurrent(generation, controller, mode, viewId)) {
-        await _detachOutput(controller, mode);
-        binding.owner = null;
-        binding.mode = null;
-        return;
-      }
-      _attachedController = controller;
-      _attachedMode = mode;
-      _attachedViewId = viewId;
-      if (mode == RenderMode.texture) {
-        setState(() => _textureId = textureId);
+      try {
+        int? textureId;
+        if (mode == RenderMode.texture) {
+          textureId = await controller.platform.attachTexture(
+            controller.controllerId,
+          );
+        } else {
+          await controller.platform.attachView(
+            controllerId: controller.controllerId,
+            viewId: viewId!,
+          );
+        }
+        binding.owner = _outputOwner;
+        binding.mode = mode;
+        if (!_isCurrent(generation, controller, mode, viewId)) {
+          try {
+            await _detachOutput(controller, mode);
+          } finally {
+            binding.forget(_outputOwner);
+          }
+          return;
+        }
+        binding.remember(_outputOwner, _scheduleReconcile);
+        _attachedController = controller;
+        _attachedMode = mode;
+        _attachedViewId = viewId;
+        if (mode == RenderMode.texture) {
+          setState(() => _textureId = textureId);
+        }
+      } catch (_) {
+        binding.forget(_outputOwner);
+        if (attachmentMatches) {
+          _attachedController = null;
+          _attachedMode = null;
+          _attachedViewId = null;
+        }
+        rethrow;
       }
     });
   }
@@ -315,18 +332,18 @@ class _NativeVideoViewState extends State<NativeVideoView> {
       return;
     }
     final _OutputBinding binding = _bindingFor(controller);
+    _attachedController = null;
+    _attachedMode = null;
+    _attachedViewId = null;
     await binding.run(() async {
-      if (identical(binding.owner, _outputOwner)) {
-        await _detachOutput(controller, mode);
-        binding.owner = null;
-        binding.mode = null;
+      try {
+        if (identical(binding.owner, _outputOwner)) {
+          await _detachOutput(controller, mode);
+        }
+      } finally {
+        binding.forget(_outputOwner);
       }
     });
-    if (identical(_attachedController, controller) && _attachedMode == mode) {
-      _attachedController = null;
-      _attachedMode = null;
-      _attachedViewId = null;
-    }
   }
 
   Future<void> _detachOutput(FeedController controller, RenderMode mode) {
@@ -436,7 +453,28 @@ class _NativeVideoViewState extends State<NativeVideoView> {
 class _OutputBinding {
   Object? owner;
   RenderMode? mode;
+  final Map<Object, VoidCallback> _previousOwners = <Object, VoidCallback>{};
   Future<void> _queue = Future<void>.value();
+
+  void remember(Object owner, VoidCallback restore) {
+    _previousOwners.remove(owner);
+    _previousOwners[owner] = restore;
+  }
+
+  void forget(Object owner) {
+    _previousOwners.remove(owner);
+    if (identical(owner, this.owner)) {
+      this.owner = null;
+      mode = null;
+    }
+    restoreIfVacant();
+  }
+
+  void restoreIfVacant() {
+    if (owner == null) {
+      _previousOwners.values.lastOrNull?.call();
+    }
+  }
 
   Future<void> run(Future<void> Function() operation) {
     final Future<void> result = _queue.then((_) => operation());
