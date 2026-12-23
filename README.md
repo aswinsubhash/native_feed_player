@@ -197,6 +197,10 @@ await player.evictCachedMedia(<String>['clip-1']);
 await player.clearMediaCache();
 ```
 
+Targeted eviction uses the sources' current cache identities. After changing
+headers or trusted header origins, call `clearMediaCache()` to remove entries
+from the previous credential policy, for example during logout.
+
 **The two platforms are not equivalent, and this is a real limitation:**
 
 | | Android | iOS |

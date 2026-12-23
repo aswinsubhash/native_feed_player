@@ -300,6 +300,9 @@ class FeedPlayer {
   }
 
   /// Drops cached media bytes for [sourceIds], or all sources when omitted.
+  ///
+  /// Targeted eviction uses current cache identities. Use [clearMediaCache]
+  /// to remove bytes stored under previous credentials or trusted origins.
   Future<void> evictCachedMedia([List<String> sourceIds = const <String>[]]) {
     _ensureNotDisposed();
     final List<String> requestedIds = List<String>.unmodifiable(sourceIds);
