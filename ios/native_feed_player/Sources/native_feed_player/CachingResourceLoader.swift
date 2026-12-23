@@ -1220,6 +1220,9 @@ extension CachingResourceLoader: URLSessionDataDelegate {
         transfer.buffer.contiguousEnd(from: 0) == fetch.start
       {
         total = fetch.start
+        if transfer.validator == nil {
+          transfer.stagingDeclined = true
+        }
       } else {
         throw Self.error(.protocolViolation, "Media server rejected a range inside the resource.")
       }

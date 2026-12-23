@@ -3400,12 +3400,16 @@ final class StreamingLoaderTests: XCTestCase {
     MediaStubProtocol.reset(.init(
       payload: fixture, maxRangeBytes: 1024, rangeTotalKnown: false, reportsUnsatisfiedRangeTotal: false
     ))
+    let client = cache.register(enabled: true, maxBytes: 1 << 20)
+    defer { cache.release(client) }
 
-    XCTAssertTrue(play(client: nil).advanced)
+    XCTAssertTrue(play(client: client).advanced)
     XCTAssertTrue(failures.isEmpty, "\(failures)")
     XCTAssertTrue(MediaStubProtocol.requests.contains {
       $0.value(forHTTPHeaderField: "Range") == "bytes=\(fixture.count)-\(fixture.count + 2047)"
     })
+    XCTAssertNil(cache.cachedFile(forIdentity: identity, client: client))
+    XCTAssertEqual(storage().reserved, 0)
   }
 
   func testRepresentationChangeMidStreamIsDetected() {
