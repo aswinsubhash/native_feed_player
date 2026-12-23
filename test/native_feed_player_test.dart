@@ -786,6 +786,7 @@ void main() {
 
       await expectLater(replacement.initialize(), throwsStateError);
 
+      expect(platform.disposeCalls, 1, reason: 'the old session is released');
       await player.clearMediaCache();
     });
 

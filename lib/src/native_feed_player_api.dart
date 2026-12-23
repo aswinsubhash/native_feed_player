@@ -93,6 +93,10 @@ class FeedPlayer {
       } catch (_) {
         _session.owner = null;
         _invalidateSession();
+        // The previous session has no owner left to release its players.
+        try {
+          await _platform.dispose();
+        } catch (_) {}
         rethrow;
       }
     }, requiresOwnership: false);

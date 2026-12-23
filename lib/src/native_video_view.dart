@@ -340,6 +340,9 @@ class _NativeVideoViewState extends State<NativeVideoView> {
         if (identical(binding.owner, _outputOwner)) {
           await _detachOutput(controller, mode);
         }
+      } catch (error, stackTrace) {
+        // Report here so the failure cannot block the next attachment.
+        _reportAsyncError(error, stackTrace, 'detaching the video output');
       } finally {
         binding.forget(_outputOwner);
       }

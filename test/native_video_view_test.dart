@@ -399,6 +399,25 @@ void main() {
     expect(find.byType(Texture), findsOneWidget);
   });
 
+  testWidgets('a failed detach does not block the next controller', (
+    WidgetTester tester,
+  ) async {
+    final FeedController a = await player.controllerFor('a');
+    final FeedController b = await player.controllerFor('b');
+    await tester.pumpWidget(await wrap(a));
+    await tester.pump();
+    final Completer<void> detachment = Completer<void>();
+    platform.nextDetachTexture = detachment;
+    await tester.pumpWidget(await wrap(b));
+    await tester.pump();
+    detachment.completeError(StateError('detach failed'));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isA<StateError>());
+    expect(platform.attachedTextureControllerIds.last, b.controllerId);
+    expect(find.byType(Texture), findsOneWidget);
+  });
+
   testWidgets(
     'replacement widgets serialize in-flight controller attachments',
     (WidgetTester tester) async {

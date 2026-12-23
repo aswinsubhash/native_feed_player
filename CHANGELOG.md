@@ -4,6 +4,12 @@
 - Keep iOS feeds without audible controllers from taking exclusive audio focus.
 - Keep cached iOS videos when a new cache reservation cannot fit.
 - Close iOS staging files when another engine evicts the entry during download.
+- Play iOS media in full when a server caps byte ranges without declaring the total size.
+- Keep source headers from overriding `Accept-Encoding` and `If-Range` on iOS, and compare ETags and modification dates separately.
+- Restore the remaining `NativeVideoView` when another view of the same controller closes, and attach the next controller even when detaching the previous one fails.
+- Release the playback session when `FeedPlayer.initialize` fails, so another player can take over.
+- Run Android cache eviction queued ahead of cache opening instead of timing out.
+- Document that `evictCachedMedia` leaves entries stored under earlier credentials; use `clearMediaCache` on logout.
 
 ## 0.1.0-beta.1
 
