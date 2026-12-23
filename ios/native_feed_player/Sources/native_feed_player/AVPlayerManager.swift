@@ -11,17 +11,18 @@ struct AdaptivePreloadPolicy {
   static let stableRecoveryIntervalMs: Int64 = 15_000
 
   private(set) var scale = 1.0
-  private var rebuffersSinceDegrade = 0
+  private var recentRebuffersMs: [Int64] = []
   private var stableSinceMs: Int64?
 
   @discardableResult
-  mutating func noteRebuffer(at _: Int64) -> Bool {
+  mutating func noteRebuffer(at uptimeMs: Int64) -> Bool {
     stableSinceMs = nil
-    rebuffersSinceDegrade += 1
-    guard rebuffersSinceDegrade >= Self.rebuffersBeforeDegrade else {
+    recentRebuffersMs.removeAll { uptimeMs - $0 > 30_000 }
+    recentRebuffersMs.append(uptimeMs)
+    guard recentRebuffersMs.count >= Self.rebuffersBeforeDegrade else {
       return false
     }
-    rebuffersSinceDegrade = 0
+    recentRebuffersMs.removeAll()
     let next = max(scale / 2, Self.minimumScale)
     guard next != scale else {
       return false
@@ -39,7 +40,7 @@ struct AdaptivePreloadPolicy {
     guard uptimeMs - stableSinceMs >= Self.stableRecoveryIntervalMs else {
       return false
     }
-    rebuffersSinceDegrade = 0
+    recentRebuffersMs.removeAll()
     self.stableSinceMs = uptimeMs
     guard scale < 1 else {
       return false
@@ -52,21 +53,112 @@ struct AdaptivePreloadPolicy {
   mutating func noteMemoryPressure(at _: Int64) -> Bool {
     let changed = scale != Self.minimumScale
     scale = Self.minimumScale
-    rebuffersSinceDegrade = 0
+    recentRebuffersMs.removeAll()
     stableSinceMs = nil
     return changed
   }
 
   mutating func reset() {
     scale = 1
-    rebuffersSinceDegrade = 0
+    recentRebuffersMs.removeAll()
     stableSinceMs = nil
+  }
+
+  mutating func interruptPlayback() {
+    stableSinceMs = nil
+  }
+}
+
+/// Coordinates activation and audio policy for the app-wide audio session.
+final class SharedAudioSession {
+  typealias SetActive = (Bool, AVAudioSession.SetActiveOptions) throws -> Void
+
+  enum Policy: Int {
+    case ambient
+    case mixingPlayback
+    case exclusivePlayback
+
+    func apply() throws {
+      let session = AVAudioSession.sharedInstance()
+      let category: AVAudioSession.Category = self == .ambient ? .ambient : .playback
+      let mode: AVAudioSession.Mode = self == .ambient ? .default : .moviePlayback
+      let options: AVAudioSession.CategoryOptions = self == .exclusivePlayback ? [] : [.mixWithOthers]
+      if session.category != category || session.mode != mode || session.categoryOptions != options {
+        try session.setCategory(category, mode: mode, options: options)
+      }
+    }
+  }
+
+  static let shared = SharedAudioSession {
+    try AVAudioSession.sharedInstance().setActive($0, options: $1)
+  }
+
+  private let setActive: SetActive
+  private let lock = NSLock()
+  private var policies: [ObjectIdentifier: Policy] = [:]
+
+  private var effectivePolicy: Policy? {
+    policies.values.max { $0.rawValue < $1.rawValue }
+  }
+
+  init(setActive: @escaping SetActive) {
+    self.setActive = setActive
+  }
+
+  func claim(owner: ObjectIdentifier, policy: Policy) throws {
+    try lock.withLock {
+      let needsActivation = policies.isEmpty
+      let previous = policies.updateValue(policy, forKey: owner)
+      do {
+        try effectivePolicy?.apply()
+        if needsActivation {
+          try setActive(true, [])
+        }
+      } catch {
+        policies[owner] = previous
+        throw error
+      }
+    }
+  }
+
+  func release(owner: ObjectIdentifier) {
+    lock.withLock {
+      guard policies.removeValue(forKey: owner) != nil else { return }
+      if let effectivePolicy {
+        try? effectivePolicy.apply()
+      } else {
+        try? setActive(false, [.notifyOthersOnDeactivation])
+      }
+    }
   }
 }
 
 /// Owns `AVPlayer` instances, preload scheduling, and eviction.
 /// All mutable manager state is owned by the main dispatch queue.
 final class AVPlayerManager {
+  typealias LoopAssetLoader = (AVAsset, @escaping (Result<CMTime, Error>) -> Void) -> Void
+
+  final class DroppedFrameAccumulator {
+    private let samples = NSMapTable<AnyObject, NSNumber>.weakToStrongObjects()
+    private(set) var total = 0
+
+    func contains(item: AnyObject) -> Bool {
+      samples.object(forKey: item) != nil
+    }
+
+    func track(item: AnyObject) {
+      if !contains(item: item) {
+        samples.setObject(0, forKey: item)
+      }
+    }
+
+    func record(item: AnyObject, droppedFrames: Int) {
+      let sample = max(0, droppedFrames)
+      let previous = samples.object(forKey: item)?.intValue ?? 0
+      total += sample >= previous ? sample - previous : sample
+      samples.setObject(NSNumber(value: sample), forKey: item)
+    }
+  }
   typealias StateCallback = (
     _ controllerId: Int, _ status: PlaybackStatusMessage, _ error: PlaybackErrorMessage?
   ) -> Void
@@ -86,6 +178,7 @@ final class AVPlayerManager {
   private struct PreparedItem {
     let sourceId: String
     let requestIdentity: String
+    let playbackIdentity: String
     let sourceKind: FeedMediaKindMessage
     let item: AVPlayerItem
   }
@@ -102,6 +195,8 @@ final class AVPlayerManager {
     let id: Int
     let sourceId: String
     let requestIdentity: String
+    let resourceIdentity: String
+    let playbackIdentity: String
     let sourceKind: FeedMediaKindMessage
     let player: AVQueuePlayer
     let originalItem: AVPlayerItem
@@ -118,9 +213,25 @@ final class AVPlayerManager {
     var looperStatusObservation: NSKeyValueObservation?
     var readyForDisplayObservation: NSKeyValueObservation?
     var presentationSizeObservation: NSKeyValueObservation?
+    var bufferEmptyObservation: NSKeyValueObservation?
+    var loadedRangesObservation: NSKeyValueObservation?
+    var stalledObserver: NSObjectProtocol?
+    var playbackRecoveryPending = false
+    var isBuffering = false
+    var hasStartedPlayback = false
     var endObserver: NSObjectProtocol?
+    var accessLogObserver: NSObjectProtocol?
+    var currentItemObservation: NSKeyValueObservation?
+    var observedItem: AVPlayerItem?
+    let droppedFrames = DroppedFrameAccumulator()
+    var wantsToPlay = false
+    var isConfiguringLoop = false
+    var pendingSeek: CMTime?
+    var seekTarget: CMTime?
+    var isSeeking = false
+    var seekOperationGeneration = 0
+    var observerSetupDepth = 0
     var loopOperationGeneration = 0
-    var playbackCommandGeneration = 0
     var didEmitReady = false
     var didReportPlaybackError = false
 
@@ -128,6 +239,8 @@ final class AVPlayerManager {
       id: Int,
       sourceId: String,
       requestIdentity: String,
+      resourceIdentity: String,
+      playbackIdentity: String,
       sourceKind: FeedMediaKindMessage,
       player: AVQueuePlayer,
       originalItem: AVPlayerItem,
@@ -139,6 +252,8 @@ final class AVPlayerManager {
       self.id = id
       self.sourceId = sourceId
       self.requestIdentity = requestIdentity
+      self.resourceIdentity = resourceIdentity
+      self.playbackIdentity = playbackIdentity
       self.sourceKind = sourceKind
       self.player = player
       self.originalItem = originalItem
@@ -146,6 +261,12 @@ final class AVPlayerManager {
       self.targetVolume = targetVolume
       self.isMuted = isMuted
       self.createdAtVisibleGeneration = createdAtVisibleGeneration
+    }
+
+    deinit {
+      if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+      if let accessLogObserver { NotificationCenter.default.removeObserver(accessLogObserver) }
+      if let stalledObserver { NotificationCenter.default.removeObserver(stalledObserver) }
     }
   }
 
@@ -155,9 +276,17 @@ final class AVPlayerManager {
   private let onMetrics: MetricsCallback
   private let onVideoSize: VideoSizeCallback
 
+  private let makePlayer: () -> AVQueuePlayer
+  private let loadLoopAsset: LoopAssetLoader
+  private let audioSession: SharedAudioSession
+  private let applicationState: () -> UIApplication.State
+  private var isBackgrounded = false
   private let registry = FeedSourceRegistry()
   private let resourceLoaderQueue = DispatchQueue(label: "native_feed_player.loader.delegate")
   private let resourceLoader: CachingResourceLoader
+  /// This session's lease on the shared disk cache; its policy alone decides
+  /// whether this engine's playback reads or writes persistent media.
+  private var cacheClient: MediaDiskCache.Client?
   private var controllers: [Int: ManagedController] = [:]
   private var creationOrder: [Int] = []
   private var preparedItems: [String: PreparedItem] = [:]
@@ -165,6 +294,7 @@ final class AVPlayerManager {
   /// Reusable queue players required by `AVPlayerLooper`.
   private var pooledPlayers: [AVQueuePlayer] = []
   private var attachedRenderViews: [Int: NativeVideoRenderView] = [:]
+  private var textureAttachedControllerIds = Set<Int>()
 
   private var maxActivePlayers: Int = 3
   private var preloadAhead: Int = 2
@@ -175,8 +305,7 @@ final class AVPlayerManager {
   private var volume: Float = 1.0
   private var handleAudioFocus: Bool = true
   private var manageAudioSession: Bool = true
-  /// Whether the plugin activated the audio session; re-activation is skipped
-  /// until the session is reset so policy updates do not block the main thread.
+  /// Whether this manager holds an activation for the shared audio session.
   private var audioSessionActivated = false
 
   /// Controllers paused by backgrounding, to be resumed on return.
@@ -215,8 +344,16 @@ final class AVPlayerManager {
     onReleased: @escaping ReleasedCallback,
     onPosition: @escaping PositionCallback,
     onMetrics: @escaping MetricsCallback,
-    onVideoSize: @escaping VideoSizeCallback
+    onVideoSize: @escaping VideoSizeCallback,
+    makePlayer: @escaping () -> AVQueuePlayer = { AVQueuePlayer() },
+    loadLoopAsset: @escaping LoopAssetLoader = AVPlayerManager.loadLoopAssetMetadata,
+    applicationState: @escaping () -> UIApplication.State = { UIApplication.shared.applicationState },
+    audioSession: SharedAudioSession = .shared
   ) {
+    self.makePlayer = makePlayer
+    self.loadLoopAsset = loadLoopAsset
+    self.applicationState = applicationState
+    self.audioSession = audioSession
     self.resourceLoader = CachingResourceLoader(queue: resourceLoaderQueue)
     self.onState = onState
     self.onReleased = onReleased
@@ -246,6 +383,13 @@ final class AVPlayerManager {
     }
     stopObservingAppLifecycle()
     resourceLoader.shutdown()
+    if let cacheClient {
+      MediaDiskCache.shared.release(cacheClient)
+    }
+    for managed in controllers.values {
+      managed.player.pause()
+    }
+    deactivateAudioSession()
   }
 
   func initialize(config: FeedPlayerConfigMessage) {
@@ -260,7 +404,8 @@ final class AVPlayerManager {
     applyAudioPolicy(config.audio)
     maxTotalPlayers = maxActivePlayers + preloadAhead + preloadBehind + 1
 
-    MediaDiskCache.shared.configure(
+    releaseCacheClient()
+    cacheClient = MediaDiskCache.shared.register(
       enabled: config.cache.enabled,
       maxBytes: config.cache.maxBytes
     )
@@ -278,12 +423,18 @@ final class AVPlayerManager {
     try validateSources(sources)
     registry.replaceAll(sources)
     releaseOrphanedPreparedItems()
+    releaseOrphanedControllers()
+    enforceVisibleWindowEviction()
+    schedulePreloadWindow()
+  }
+
+  private func releaseOrphanedControllers() {
     let orphanedControllerIds = controllers.values
       .filter { managed in
         guard let source = registry.source(id: managed.sourceId) else {
           return true
         }
-        return source.cacheIdentity != managed.requestIdentity || source.kind != managed.sourceKind
+        return source.playbackIdentity != managed.playbackIdentity
       }
       .map(\.id)
     for controllerId in orphanedControllerIds {
@@ -293,14 +444,14 @@ final class AVPlayerManager {
         shouldReschedule: false
       )
     }
-    enforceVisibleWindowEviction()
-    schedulePreloadWindow()
   }
 
   func appendSources(_ sources: [RegisteredSource]) throws {
     assertMainQueue()
     try validateSources(sources)
     registry.append(sources)
+    releaseOrphanedPreparedItems()
+    releaseOrphanedControllers()
     schedulePreloadWindow()
   }
 
@@ -336,6 +487,9 @@ final class AVPlayerManager {
     }
     try validateSources([source])
 
+    if controllers[controllerId] != nil {
+      disposeControllerInternal(controllerId: controllerId, reason: .disposed, shouldReschedule: false)
+    }
     evictToActiveLimit(protectedSourceId: sourceId)
 
     guard let item = takePreparedItem(for: source) ?? makePlayerItem(for: source) else {
@@ -346,7 +500,10 @@ final class AVPlayerManager {
     }
     let player = obtainReusablePlayer()
     player.removeAllItems()
-    player.automaticallyWaitsToMinimizeStalling = true
+    let isResourceLoaded = (item.asset as? AVURLAsset).flatMap {
+      CachingResourceLoader.identity(from: $0.url)
+    } != nil
+    player.automaticallyWaitsToMinimizeStalling = !isResourceLoaded
     player.volume = muted ? 0 : volume
     // A recycled player must not inherit the previous controller's mute.
     player.isMuted = muted
@@ -355,6 +512,8 @@ final class AVPlayerManager {
       id: controllerId,
       sourceId: sourceId,
       requestIdentity: source.cacheIdentity,
+      resourceIdentity: source.resourceIdentity,
+      playbackIdentity: source.playbackIdentity,
       sourceKind: source.kind,
       player: player,
       originalItem: item,
@@ -364,28 +523,27 @@ final class AVPlayerManager {
       createdAtVisibleGeneration: visibleGeneration
     )
 
+    managed.wantsToPlay = autoPlay
+    controllers[controllerId] = managed
+    configureAudioSession()
+    creationOrder.append(controllerId)
+    metricsByController[controllerId] = PlaybackMetrics()
+    observeCurrentItem(to: managed)
     if looping {
       // AVPlayerLooper schedules gapless repeats.
-      managed.looper = AVPlayerLooper(player: player, templateItem: item)
+      onState(controllerId, .preparing, nil)
+      configureLoop(managed, position: .invalid)
     } else {
       player.insert(item, after: nil)
       player.actionAtItemEnd = .pause
     }
-
-    controllers[controllerId] = managed
-    creationOrder.append(controllerId)
-    metricsByController[controllerId] = PlaybackMetrics()
-    attachLooperObserver(to: managed)
-    attachObservers(to: managed, playerItem: player.currentItem ?? item)
     emitMetrics(controllerId)
     if let renderView = attachedRenderViews[controllerId] {
       bindRenderView(renderView, to: managed)
     }
     startPositionTimerIfNeeded()
 
-    if autoPlay {
-      player.play()
-    }
+    applyPlaybackIntent(managed)
 
     // Apply eviction after controller registration.
     enforceVisibleWindowEviction()
@@ -399,8 +557,8 @@ final class AVPlayerManager {
     guard let managed = controllers[controllerId] else {
       return
     }
-    managed.playbackCommandGeneration += 1
-    managed.player.play()
+    managed.wantsToPlay = true
+    applyPlaybackIntent(managed)
   }
 
   func pause(controllerId: Int) {
@@ -409,8 +567,11 @@ final class AVPlayerManager {
     guard let managed = controllers[controllerId] else {
       return
     }
-    managed.playbackCommandGeneration += 1
-    managed.player.pause()
+    managed.wantsToPlay = false
+    applyPlaybackIntent(managed)
+    if !controllers.values.contains(where: { $0.id != controllerId && $0.player.timeControlStatus == .playing }) {
+      adaptivePreloadPolicy.interruptPlayback()
+    }
   }
 
   // MARK: - Controls
@@ -422,6 +583,7 @@ final class AVPlayerManager {
     }
     managed.targetVolume = min(max(Float(value), 0), 1)
     managed.player.volume = managed.isMuted ? 0 : managed.targetVolume
+    configureAudioSession()
   }
 
   func setMuted(controllerId: Int, value: Bool) {
@@ -430,7 +592,9 @@ final class AVPlayerManager {
       return
     }
     managed.isMuted = value
+    managed.player.isMuted = value
     managed.player.volume = value ? 0 : managed.targetVolume
+    configureAudioSession()
   }
 
   func setPlaybackSpeed(controllerId: Int, speed: Double) {
@@ -451,47 +615,246 @@ final class AVPlayerManager {
     guard let managed = controllers[controllerId], managed.looping != looping else {
       return
     }
-    let player = managed.player
-    let position = player.currentTime()
-    let shouldResume = player.timeControlStatus == .playing || player.rate != 0
-    managed.loopOperationGeneration += 1
-    let operationGeneration = managed.loopOperationGeneration
-    let playbackCommandGeneration = managed.playbackCommandGeneration
+    let position = managed.pendingSeek ?? managed.seekTarget ?? managed.player.currentTime()
+    managed.looping = looping
+    configureLoop(managed, position: position)
+  }
 
+  private func applyPlaybackIntent(_ managed: ManagedController) {
+    guard controllers[managed.id] === managed else { return }
+    if isBackgrounded && managed.wantsToPlay {
+      autoPausedControllerIds.insert(managed.id)
+    } else {
+      autoPausedControllerIds.remove(managed.id)
+    }
+    if managed.wantsToPlay && !isBackgrounded && !managed.isConfiguringLoop
+      && !managed.didReportPlaybackError {
+      if managed.player.automaticallyWaitsToMinimizeStalling {
+        managed.player.play()
+      } else {
+        managed.playbackRecoveryPending = true
+        resumeCustomPlaybackIfReady(managed)
+      }
+    } else {
+      managed.playbackRecoveryPending = false
+      managed.isBuffering = false
+      managed.player.pause()
+    }
+  }
+
+  static func hasResumeBuffer(position: CMTime, duration: CMTime, ranges: [CMTimeRange]) -> Bool {
+    guard position.isNumeric, position.seconds.isFinite, position.seconds >= 0 else { return false }
+    let time = position.seconds
+    let end = duration.isNumeric && duration.seconds.isFinite ? duration.seconds : .infinity
+    guard time < end else { return false }
+    return ranges.contains { range in
+      let start = range.start.seconds
+      let bufferedEnd = CMTimeRangeGetEnd(range).seconds
+      return start.isFinite && bufferedEnd.isFinite && start <= time && bufferedEnd > time
+        && (bufferedEnd - time >= 0.25 || bufferedEnd >= end)
+    }
+  }
+
+  private func resumeCustomPlaybackIfReady(_ managed: ManagedController) {
+    guard controllers[managed.id] === managed,
+      !managed.player.automaticallyWaitsToMinimizeStalling,
+      managed.playbackRecoveryPending, managed.wantsToPlay,
+      managed.observerSetupDepth == 0, !managed.isSeeking,
+      !isBackgrounded, !managed.isConfiguringLoop, !managed.didReportPlaybackError,
+      let item = managed.player.currentItem, item.status == .readyToPlay
+    else { return }
+    if managed.player.timeControlStatus == .playing {
+      if !item.isPlaybackBufferEmpty {
+        managed.playbackRecoveryPending = false
+        managed.isBuffering = false
+      }
+      return
+    }
+    guard !item.isPlaybackBufferEmpty,
+      Self.hasResumeBuffer(
+        position: managed.player.currentTime(), duration: item.duration,
+        ranges: item.loadedTimeRanges.map(\.timeRangeValue)
+      )
+    else {
+      noteCustomBuffering(managed)
+      return
+    }
+    managed.playbackRecoveryPending = false
+    managed.player.playImmediately(atRate: pendingRateByController[managed.id] ?? 1)
+  }
+
+  private func noteCustomBuffering(_ managed: ManagedController) {
+    guard controllers[managed.id] === managed,
+      !managed.player.automaticallyWaitsToMinimizeStalling,
+      managed.wantsToPlay, !isBackgrounded, !managed.isConfiguringLoop, !managed.isSeeking,
+      !managed.didReportPlaybackError, let item = managed.player.currentItem
+    else { return }
+    let position = managed.player.currentTime().seconds
+    let duration = item.duration.seconds
+    guard !duration.isFinite || duration <= 0 || !position.isFinite || position < duration else { return }
+    managed.playbackRecoveryPending = true
+    guard !managed.isBuffering else { return }
+    managed.isBuffering = true
+    if managed.hasStartedPlayback, var metrics = metricsByController[managed.id], metrics.hasBeenReady {
+      metrics.rebufferCount += 1
+      metricsByController[managed.id] = metrics
+      noteRebuffer()
+      emitMetrics(managed.id)
+    }
+    onState(managed.id, .buffering, nil)
+  }
+
+  private func clearBufferObservers(_ managed: ManagedController) {
+    managed.bufferEmptyObservation?.invalidate()
+    managed.bufferEmptyObservation = nil
+    managed.loadedRangesObservation?.invalidate()
+    managed.loadedRangesObservation = nil
+    if let observer = managed.stalledObserver {
+      NotificationCenter.default.removeObserver(observer)
+      managed.stalledObserver = nil
+    }
+  }
+
+  private func observeBuffering(_ managed: ManagedController, item: AVPlayerItem) {
+    clearBufferObservers(managed)
+    guard !managed.player.automaticallyWaitsToMinimizeStalling else { return }
+    let update: () -> Void = { [weak self, weak managed, weak item] in
+      self?.onMain { [weak self, weak managed, weak item] in
+        guard let self, let managed, let item,
+          self.controllers[managed.id] === managed, managed.player.currentItem === item
+        else { return }
+        if item.isPlaybackBufferEmpty, managed.player.timeControlStatus != .playing {
+          self.noteCustomBuffering(managed)
+        }
+        self.resumeCustomPlaybackIfReady(managed)
+      }
+    }
+    managed.bufferEmptyObservation = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { _, _ in update() }
+    managed.loadedRangesObservation = item.observe(\.loadedTimeRanges, options: [.new]) { _, _ in update() }
+    managed.stalledObserver = NotificationCenter.default.addObserver(
+      forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main
+    ) { [weak self, weak managed, weak item] _ in
+      guard let self, let managed, let item, managed.player.currentItem === item else { return }
+      self.noteCustomBuffering(managed)
+      self.resumeCustomPlaybackIfReady(managed)
+    }
+  }
+
+  static func loadLoopAssetMetadata(
+    _ asset: AVAsset,
+    completion: @escaping (Result<CMTime, Error>) -> Void
+  ) {
+    let keys = ["duration", "playable", "tracks"]
+    asset.loadValuesAsynchronously(forKeys: keys) {
+      for key in keys {
+        var error: NSError?
+        guard asset.statusOfValue(forKey: key, error: &error) == .loaded else {
+          completion(.failure((error as Error?) ?? PlaybackSetupError(
+            code: "media_malformed", message: "Unable to load looping asset \(key)."
+          )))
+          return
+        }
+      }
+      guard asset.isPlayable else {
+        completion(.failure(PlaybackSetupError(
+          code: "media_malformed", message: "The looping asset is not playable."
+        )))
+        return
+      }
+      completion(.success(asset.duration))
+    }
+  }
+
+  private func configureLoop(_ managed: ManagedController, position: CMTime) {
+    guard controllers[managed.id] === managed, !managed.didReportPlaybackError else { return }
+    managed.loopOperationGeneration += 1
+    let generation = managed.loopOperationGeneration
+    managed.seekOperationGeneration += 1
+    managed.isSeeking = false
+    managed.seekTarget = position.isNumeric ? position : nil
+    managed.isConfiguringLoop = true
+    managed.player.pause()
     managed.looperStatusObservation?.invalidate()
     managed.looperStatusObservation = nil
     managed.looper?.disableLooping()
     managed.looper = nil
-    player.removeAllItems()
-    managed.looping = looping
-    if looping {
-      managed.looper = AVPlayerLooper(player: player, templateItem: managed.originalItem)
-    } else {
-      player.insert(managed.originalItem, after: nil)
-      player.actionAtItemEnd = .pause
+    managed.player.removeAllItems()
+    guard managed.looping else {
+      managed.player.insert(managed.originalItem, after: nil)
+      managed.player.actionAtItemEnd = .pause
+      finishLoopConfiguration(managed, generation: generation, position: position)
+      return
     }
-    attachLooperObserver(to: managed)
-    attachObservers(to: managed, playerItem: player.currentItem ?? managed.originalItem)
-    if position.isNumeric {
-      player.seek(to: position, toleranceBefore: .zero, toleranceAfter: .zero) {
-        [weak self, weak managed, weak player] completed in
-        guard completed else {
-          return
-        }
-        DispatchQueue.main.async {
-          guard let self, let managed, let player,
-            self.controllers[managed.id] === managed,
-            managed.loopOperationGeneration == operationGeneration,
-            managed.playbackCommandGeneration == playbackCommandGeneration,
-            shouldResume
-          else {
-            return
+    loadLoopAsset(managed.originalItem.asset) { [weak self, weak managed] result in
+      DispatchQueue.main.async {
+        guard let self, let managed,
+          self.controllers[managed.id] === managed,
+          managed.loopOperationGeneration == generation,
+          managed.looping, !managed.didReportPlaybackError
+        else { return }
+        do {
+          let duration = try result.get()
+          guard duration.isNumeric, duration.seconds.isFinite, duration.seconds > 0 else {
+            throw PlaybackSetupError(
+              code: "media_malformed", message: "Looping requires a finite, positive asset duration."
+            )
           }
-          player.play()
+          managed.looper = AVPlayerLooper(
+            player: managed.player, templateItem: managed.originalItem,
+            timeRange: CMTimeRange(start: .zero, duration: duration)
+          )
+          self.attachLooperObserver(to: managed)
+          self.finishLoopConfiguration(managed, generation: generation, position: position)
+        } catch {
+          managed.isConfiguringLoop = false
+          let mapped: PlaybackErrorMessage
+          if let setup = error as? PlaybackSetupError {
+            mapped = PlaybackErrorMessage(
+              code: setup.code, message: setup.message, isRecoverable: false, platformCode: nil
+            )
+          } else {
+            mapped = PlaybackErrorMapper.map(error, sourceId: managed.sourceId)
+          }
+          self.reportPlaybackFailure(managed, mapped)
         }
       }
-    } else if shouldResume {
-      player.play()
+    }
+  }
+
+  private func finishLoopConfiguration(
+    _ managed: ManagedController, generation: Int, position: CMTime
+  ) {
+    guard controllers[managed.id] === managed,
+      managed.loopOperationGeneration == generation, !managed.didReportPlaybackError
+    else { return }
+    let target = managed.pendingSeek ?? position
+    managed.pendingSeek = nil
+    guard target.isNumeric, target.seconds >= 0 else {
+      managed.seekTarget = nil
+      managed.isConfiguringLoop = false
+      applyPlaybackIntent(managed)
+      return
+    }
+    managed.seekTarget = target
+    managed.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) {
+      [weak self, weak managed] finished in
+      DispatchQueue.main.async {
+        guard let self, let managed,
+          self.controllers[managed.id] === managed,
+          managed.loopOperationGeneration == generation, !managed.didReportPlaybackError
+        else { return }
+        if managed.pendingSeek != nil {
+          self.finishLoopConfiguration(managed, generation: generation, position: .invalid)
+        } else {
+          managed.seekTarget = nil
+          managed.isConfiguringLoop = false
+          if finished {
+            self.applyPlaybackIntent(managed)
+          } else {
+            managed.playbackRecoveryPending = false
+          }
+        }
+      }
     }
   }
 
@@ -500,15 +863,27 @@ final class AVPlayerManager {
     assertMainQueue()
     muted = policy.muted
     volume = min(max(Float(policy.volume), 0), 1)
-    handleAudioFocus = policy.handleAudioFocus && !policy.muted
+    // Kept as requested: it applies whenever any controller is audible,
+    // including one unmuted individually under a muted feed policy.
+    handleAudioFocus = policy.handleAudioFocus
+    if manageAudioSession && !policy.manageAudioSession {
+      deactivateAudioSession()
+    }
     manageAudioSession = policy.manageAudioSession
 
-    configureAudioSession()
     for managed in controllers.values {
       managed.targetVolume = volume
       managed.isMuted = muted
+      managed.player.isMuted = muted
       managed.player.volume = muted ? 0 : volume
     }
+    // After the loop: the category follows the controllers' new states.
+    configureAudioSession()
+  }
+
+  /// Whether any live controller can be heard.
+  private var hasAudibleOutput: Bool {
+    controllers.values.contains { !$0.isMuted && $0.targetVolume > 0 }
   }
 
   private func configureAudioSession() {
@@ -516,44 +891,20 @@ final class AVPlayerManager {
     guard manageAudioSession else {
       return
     }
-    let session = AVAudioSession.sharedInstance()
+    let policy: SharedAudioSession.Policy = !hasAudibleOutput ? .ambient
+      : handleAudioFocus ? .exclusivePlayback : .mixingPlayback
     do {
-      // While manageAudioSession is on the plugin owns category, mode, and
-      // options, so compare against exactly what it would set. AVFoundation
-      // reports back the options it was given, so the comparison is stable
-      // and skips redundant setCategory calls.
-      if muted {
-        // Preserve external audio while muted. .moviePlayback is only valid
-        // with .playback, so the ambient path uses the default mode.
-        if session.category != .ambient || session.mode != .default
-          || session.categoryOptions != [.mixWithOthers]
-        {
-          try session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
-        }
-      } else if handleAudioFocus {
-        if session.category != .playback || session.mode != .moviePlayback
-          || !session.categoryOptions.isEmpty
-        {
-          try session.setCategory(.playback, mode: .moviePlayback)
-        }
-      } else {
-        if session.category != .playback || session.mode != .moviePlayback
-          || session.categoryOptions != [.mixWithOthers]
-        {
-          try session.setCategory(
-            .playback,
-            mode: .moviePlayback,
-            options: [.mixWithOthers]
-          )
-        }
-      }
-      if !audioSessionActivated {
-        try session.setActive(true, options: [])
-        audioSessionActivated = true
-      }
+      try audioSession.claim(owner: ObjectIdentifier(self), policy: policy)
+      audioSessionActivated = true
     } catch {
       // Audio-session failure does not stop playback.
     }
+  }
+
+  private func deactivateAudioSession() {
+    guard manageAudioSession, audioSessionActivated else { return }
+    audioSessionActivated = false
+    audioSession.release(owner: ObjectIdentifier(self))
   }
 
   // MARK: - App lifecycle
@@ -563,6 +914,7 @@ final class AVPlayerManager {
     guard backgroundObserver == nil, foregroundObserver == nil else {
       return
     }
+    isBackgrounded = applicationState() == .background
     let center = NotificationCenter.default
     backgroundObserver = center.addObserver(
       forName: UIApplication.didEnterBackgroundNotification,
@@ -595,33 +947,52 @@ final class AVPlayerManager {
   /// Pauses active players until the app returns to the foreground.
   private func onAppBackgrounded() {
     assertMainQueue()
-    for (controllerId, managed) in controllers
-    where managed.player.timeControlStatus == .playing {
-      autoPausedControllerIds.insert(controllerId)
-      managed.playbackCommandGeneration += 1
-      managed.player.pause()
+    isBackgrounded = true
+    adaptivePreloadPolicy.interruptPlayback()
+    for managed in controllers.values {
+      applyPlaybackIntent(managed)
     }
   }
 
   private func onAppForegrounded() {
     assertMainQueue()
-    for controllerId in autoPausedControllerIds {
-      guard let managed = controllers[controllerId] else {
-        continue
-      }
-      managed.playbackCommandGeneration += 1
-      managed.player.play()
+    isBackgrounded = false
+    for managed in controllers.values {
+      applyPlaybackIntent(managed)
     }
     autoPausedControllerIds.removeAll()
   }
 
   func seekTo(controllerId: Int, positionMs: Int64) {
     assertMainQueue()
-    guard let player = controllers[controllerId]?.player else {
+    guard let managed = controllers[controllerId] else {
       return
     }
     let time = CMTime(value: max(Int64(0), positionMs), timescale: 1000)
-    player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+    if managed.isConfiguringLoop {
+      managed.pendingSeek = time
+      return
+    }
+    managed.seekOperationGeneration += 1
+    let generation = managed.seekOperationGeneration
+    managed.isSeeking = true
+    managed.seekTarget = time
+    managed.player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) {
+      [weak self, weak managed] finished in
+      self?.onMain { [weak self, weak managed] in
+        guard let self, let managed,
+          self.controllers[managed.id] === managed,
+          managed.seekOperationGeneration == generation, !managed.didReportPlaybackError
+        else { return }
+        managed.isSeeking = false
+        managed.seekTarget = nil
+        if finished, !managed.player.automaticallyWaitsToMinimizeStalling {
+          self.applyPlaybackIntent(managed)
+        } else if !finished {
+          managed.playbackRecoveryPending = false
+        }
+      }
+    }
   }
 
   func disposeController(controllerId: Int) {
@@ -665,6 +1036,8 @@ final class AVPlayerManager {
     return controllers[controllerId]?.player
   }
 
+  var preparedSourceIdsForTesting: Set<String> { Set(preparedItems.keys) }
+
   /// Routes texture-mode first pixels through the same idempotent metric path
   /// used by platform-view display readiness.
   func markTextureFirstFrame(controllerId: Int) {
@@ -672,9 +1045,18 @@ final class AVPlayerManager {
     markFirstFrame(controllerId)
   }
 
+  func setTextureAttached(_ attached: Bool, controllerId: Int) {
+    assertMainQueue()
+    if attached, controllers[controllerId] != nil {
+      textureAttachedControllerIds.insert(controllerId)
+    } else {
+      textureAttachedControllerIds.remove(controllerId)
+    }
+  }
+
   func handleResourceFailure(identity: String, error: Error) {
     assertMainQueue()
-    for managed in controllers.values where managed.requestIdentity == identity {
+    for managed in controllers.values where managed.resourceIdentity == identity {
       reportPlaybackFailure(
         managed,
         PlaybackErrorMapper.map(error, sourceId: managed.sourceId)
@@ -703,8 +1085,8 @@ final class AVPlayerManager {
     preloadGeneration += 1
     adaptivePreloadPolicy.noteMemoryPressure(at: AVPlayerManager.currentUptimeMs())
     discardAllPreparedItems()
-    drainPooledPlayers(keep: 0)
     enforceVisibleWindowEviction(forceAggressive: true)
+    drainPooledPlayers(keep: 0)
   }
 
   /// Reduces the preload window after repeated stalls.
@@ -721,10 +1103,18 @@ final class AVPlayerManager {
     }
   }
 
-  func disposeAll() {
+  func disposeAll(reason: ReleaseReasonMessage = .engineDetached) {
     assertMainQueue()
-    resetSession(reason: .engineDetached)
+    resetSession(reason: reason)
     stopObservingAppLifecycle()
+    releaseCacheClient()
+  }
+
+  private func releaseCacheClient() {
+    if let cacheClient {
+      MediaDiskCache.shared.release(cacheClient)
+    }
+    cacheClient = nil
   }
 
   private func resetSession(reason: ReleaseReasonMessage) {
@@ -742,6 +1132,7 @@ final class AVPlayerManager {
       renderView.setPlayer(nil)
     }
     attachedRenderViews.removeAll()
+    textureAttachedControllerIds.removeAll()
     registry.clear()
     discardAllPreparedItems()
     metricsByController.removeAll()
@@ -754,7 +1145,7 @@ final class AVPlayerManager {
     positionTimer?.invalidate()
     positionTimer = nil
     // A fresh session must re-activate the audio session.
-    audioSessionActivated = false
+    deactivateAudioSession()
   }
 
   // MARK: - Prebuffering
@@ -763,6 +1154,7 @@ final class AVPlayerManager {
     guard let prepared = preparedItems.removeValue(forKey: sourceId) else {
       return
     }
+    prepared.item.asset.cancelLoading()
     let identity = prepared.requestIdentity
     let stillUsed = preparedItems.values.contains { $0.requestIdentity == identity }
       || controllers.values.contains { $0.requestIdentity == identity }
@@ -785,7 +1177,9 @@ final class AVPlayerManager {
       ahead: preloadAhead,
       behind: preloadBehind,
       scale: adaptivePreloadPolicy.scale
-    )
+    ).filter { source in
+      !controllers.values.contains(where: { $0.sourceId == source.id })
+    }.prefix(maxConcurrentPreloads)
     let windowIds = Set(window.map(\.id))
 
     for sourceId in Array(preparedItems.keys) where !windowIds.contains(sourceId) {
@@ -797,11 +1191,8 @@ final class AVPlayerManager {
       if availableSlots == 0 {
         break
       }
-      if controllers.values.contains(where: { $0.sourceId == source.id }) {
-        continue
-      }
       if let existing = preparedItems[source.id] {
-        if existing.requestIdentity == source.cacheIdentity && existing.sourceKind == source.kind {
+        if existing.playbackIdentity == source.playbackIdentity {
           continue
         }
         discardPreparedItem(sourceId: source.id)
@@ -826,6 +1217,7 @@ final class AVPlayerManager {
         self.preparedItems[fresh.id] = PreparedItem(
           sourceId: fresh.id,
           requestIdentity: fresh.cacheIdentity,
+          playbackIdentity: fresh.playbackIdentity,
           sourceKind: fresh.kind,
           item: item
         )
@@ -843,8 +1235,7 @@ final class AVPlayerManager {
 
   private func takePreparedItem(for source: RegisteredSource) -> AVPlayerItem? {
     guard let prepared = preparedItems[source.id],
-      prepared.requestIdentity == source.cacheIdentity,
-      prepared.sourceKind == source.kind
+      prepared.playbackIdentity == source.playbackIdentity
     else {
       discardPreparedItem(sourceId: source.id)
       return nil
@@ -900,15 +1291,19 @@ final class AVPlayerManager {
     }
 
     let asset: AVURLAsset
-    if (shouldCache(source) || !source.headers.isEmpty) && !isHLS(source),
-      let interceptURL = resourceLoader.prepareURL(
+    // Only network media streams through the loader; local files stay
+    // file-backed instead of being copied into a download.
+    let isNetwork = ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+    if isNetwork, (shouldCache(source) || !source.headers.isEmpty) && !isHLS(source),
+      let cachedAsset = resourceLoader.prepareAsset(
         for: source.uri,
         headers: source.headers,
-        cacheKey: source.cacheKey
+        cacheKey: source.cacheKey,
+        trustedOrigins: source.trustedHeaderOrigins,
+        client: cacheClient
       )
     {
-      asset = AVURLAsset(url: interceptURL)
-      asset.resourceLoader.setDelegate(resourceLoader, queue: resourceLoaderQueue)
+      asset = cachedAsset
     } else {
       asset = AVURLAsset(url: url)
     }
@@ -919,7 +1314,7 @@ final class AVPlayerManager {
   }
 
   private func shouldCache(_ source: RegisteredSource) -> Bool {
-    guard MediaDiskCache.shared.isEnabled else {
+    guard cacheClient?.enabled == true else {
       return false
     }
     switch source.kind {
@@ -938,24 +1333,15 @@ final class AVPlayerManager {
 
   func clearMediaCache(completion: @escaping () -> Void) {
     assertMainQueue()
-    resourceLoader.cancelAll {
-      MediaDiskCache.shared.evictAll(completion: completion)
-    }
+    resourceLoader.evictCachedMedia(completion: completion)
   }
 
   /// Evicts the given sources, or everything when `sourceIds` is empty.
   func evictCachedMedia(_ sourceIds: [String], completion: @escaping () -> Void) {
     assertMainQueue()
-    guard !sourceIds.isEmpty else {
-      resourceLoader.cancelAll {
-        MediaDiskCache.shared.evictAll(completion: completion)
-      }
-      return
-    }
-    let identities = Set(sourceIds.compactMap { registry.source(id: $0)?.cacheIdentity })
-    resourceLoader.cancel(identities: identities) {
-      MediaDiskCache.shared.evict(identities: identities, completion: completion)
-    }
+    let identities: Set<String>? = sourceIds.isEmpty ? nil
+      : Set(sourceIds.compactMap { registry.source(id: $0)?.cacheIdentity })
+    resourceLoader.evictCachedMedia(identities: identities, completion: completion)
   }
 
   func cacheStatus(sourceId: String, completion: @escaping (CacheStatusMessage) -> Void) {
@@ -996,7 +1382,7 @@ final class AVPlayerManager {
         discardPreparedItem(sourceId: sourceId)
         continue
       }
-      if prepared.requestIdentity != source.cacheIdentity || prepared.sourceKind != source.kind {
+      if prepared.playbackIdentity != source.playbackIdentity {
         discardPreparedItem(sourceId: sourceId)
       }
     }
@@ -1009,15 +1395,15 @@ final class AVPlayerManager {
       return
     }
 
-    let keepAhead = forceAggressive ? 0 : preloadAhead
-    let keepBehind = forceAggressive ? 0 : preloadBehind
+    let (keepAhead, keepBehind) = forceAggressive ? (0, 0)
+      : registry.windowBudgets(ahead: preloadAhead, behind: preloadBehind)
 
     let toEvict = controllers.filter { (_, managed) in
       let rank = registry.source(id: managed.sourceId)?.rank
       let outsideWindow: Bool
       if let rank {
-        let delta = rank - visibleRank
-        outsideWindow = delta < -keepBehind || delta > keepAhead
+        let distance = registry.distanceFromVisible(id: managed.sourceId) ?? .max
+        outsideWindow = distance > (rank < visibleRank ? keepBehind : keepAhead)
       } else {
         outsideWindow = true
       }
@@ -1102,11 +1488,26 @@ final class AVPlayerManager {
     guard let managed = controllers.removeValue(forKey: controllerId) else {
       return
     }
+    if !controllers.values.contains(where: { $0.player.timeControlStatus == .playing }) {
+      adaptivePreloadPolicy.interruptPlayback()
+    }
+    // A released audible controller may leave only muted ones behind.
+    if !managed.isMuted, managed.targetVolume > 0, audioSessionActivated {
+      configureAudioSession()
+    }
 
     creationOrder.removeAll(where: { $0 == controllerId })
     if let endObserver = managed.endObserver {
       NotificationCenter.default.removeObserver(endObserver)
     }
+    managed.loopOperationGeneration += 1
+    managed.seekOperationGeneration += 1
+    managed.isSeeking = false
+    managed.seekTarget = nil
+    managed.originalItem.asset.cancelLoading()
+    managed.currentItemObservation?.invalidate()
+    managed.observedItem = nil
+    clearBufferObservers(managed)
     managed.itemStatusObservation?.invalidate()
     managed.playerStatusObservation?.invalidate()
     managed.timeControlObservation?.invalidate()
@@ -1119,6 +1520,7 @@ final class AVPlayerManager {
     managed.looper?.disableLooping()
     managed.looper = nil
     attachedRenderViews.removeValue(forKey: controllerId)?.setPlayer(nil)
+    textureAttachedControllerIds.remove(controllerId)
     metricsByController.removeValue(forKey: controllerId)
     recycleOrReleasePlayer(managed.player)
     onReleased(controllerId, reason)
@@ -1178,6 +1580,13 @@ final class AVPlayerManager {
       return
     }
     managed.didReportPlaybackError = true
+    managed.wantsToPlay = false
+    managed.seekOperationGeneration += 1
+    managed.isSeeking = false
+    managed.seekTarget = nil
+    managed.loopOperationGeneration += 1
+    managed.isConfiguringLoop = false
+    applyPlaybackIntent(managed)
     onState(managed.id, .error, error)
   }
 
@@ -1206,8 +1615,52 @@ final class AVPlayerManager {
     }
   }
 
+  private func observeCurrentItem(to managed: ManagedController) {
+    managed.droppedFrames.track(item: managed.originalItem)
+    managed.accessLogObserver = NotificationCenter.default.addObserver(
+      forName: .AVPlayerItemNewAccessLogEntry, object: nil, queue: .main
+    ) { [weak self, weak managed] notification in
+      guard let self, let managed, self.controllers[managed.id] === managed,
+        let item = notification.object as? AVPlayerItem,
+        managed.droppedFrames.contains(item: item)
+      else { return }
+      self.updateDroppedFrames(controllerId: managed.id, item: item)
+    }
+    managed.currentItemObservation = managed.player.observe(\.currentItem, options: [.old, .new]) {
+      [weak self, weak managed] player, change in
+      let item = change.newValue ?? player.currentItem
+      let previousItem = change.oldValue ?? nil
+      self?.onMain { [weak self, weak managed] in
+        guard let self, let managed, self.controllers[managed.id] === managed else { return }
+        if let previousItem { managed.droppedFrames.track(item: previousItem) }
+        self.updateDroppedFrames(controllerId: managed.id, item: previousItem)
+        guard managed.player.currentItem === item else { return }
+        self.updateDroppedFrames(controllerId: managed.id, item: managed.observedItem)
+        managed.observedItem = item
+        if let item {
+          managed.droppedFrames.track(item: item)
+          self.attachObservers(to: managed, playerItem: item)
+        } else {
+          self.clearBufferObservers(managed)
+          managed.itemStatusObservation?.invalidate()
+          managed.presentationSizeObservation?.invalidate()
+          if let observer = managed.endObserver {
+            NotificationCenter.default.removeObserver(observer)
+            managed.endObserver = nil
+          }
+        }
+      }
+    }
+  }
+
   private func attachObservers(to managed: ManagedController, playerItem: AVPlayerItem) {
     assertMainQueue()
+    managed.observerSetupDepth += 1
+    defer {
+      managed.observerSetupDepth -= 1
+      resumeCustomPlaybackIfReady(managed)
+    }
+    observeBuffering(managed, item: playerItem)
     if let endObserver = managed.endObserver {
       NotificationCenter.default.removeObserver(endObserver)
       managed.endObserver = nil
@@ -1267,7 +1720,12 @@ final class AVPlayerManager {
             managed.didEmitReady = true
             self.onState(managed.id, .ready, nil)
           }
+          self.resumeCustomPlaybackIfReady(managed)
         case .unknown:
+          // Loop replicas and other replacement items start unknown while
+          // playback continues uninterrupted; only initial preparation is
+          // reported. Real stalls surface as buffering via timeControlStatus.
+          guard !managed.didEmitReady else { return }
           self.onState(managed.id, .preparing, nil)
         case .failed:
           break
@@ -1291,6 +1749,11 @@ final class AVPlayerManager {
         guard let self, let managed, self.controllers[managed.id] === managed else {
           return
         }
+        if player.timeControlStatus != .playing,
+          !self.controllers.values.contains(where: { $0.player.timeControlStatus == .playing })
+        {
+          self.adaptivePreloadPolicy.interruptPlayback()
+        }
         if let error = player.error {
           self.reportPlaybackFailure(
             managed,
@@ -1305,14 +1768,27 @@ final class AVPlayerManager {
           )
           return
         }
-        guard !managed.didReportPlaybackError else {
+        guard !managed.didReportPlaybackError, !managed.isConfiguringLoop else {
           return
         }
         switch player.timeControlStatus {
         case .paused:
+          if !player.automaticallyWaitsToMinimizeStalling,
+            managed.wantsToPlay, !self.isBackgrounded,
+            managed.playbackRecoveryPending || player.currentItem?.isPlaybackBufferEmpty == true {
+            self.noteCustomBuffering(managed)
+            self.resumeCustomPlaybackIfReady(managed)
+            return
+          }
+          guard player.currentItem?.status != .unknown else { return }
           let ready = player.currentItem?.status == .readyToPlay
           self.onState(managed.id, ready ? .paused : .idle, nil)
         case .waitingToPlayAtSpecifiedRate:
+          if !player.automaticallyWaitsToMinimizeStalling {
+            self.noteCustomBuffering(managed)
+            self.resumeCustomPlaybackIfReady(managed)
+            return
+          }
           if var metrics = self.metricsByController[managed.id], metrics.hasBeenReady {
             metrics.rebufferCount += 1
             self.metricsByController[managed.id] = metrics
@@ -1321,6 +1797,9 @@ final class AVPlayerManager {
           }
           self.onState(managed.id, .buffering, nil)
         case .playing:
+          managed.hasStartedPlayback = true
+          managed.playbackRecoveryPending = false
+          managed.isBuffering = false
           if var metrics = self.metricsByController[managed.id] {
             metrics.hasBeenReady = true
             self.metricsByController[managed.id] = metrics
@@ -1373,14 +1852,11 @@ final class AVPlayerManager {
     }
 
     // AVPlayerLooper handles item completion for looping playback.
-    guard !managed.looping else {
-      return
-    }
     managed.endObserver = NotificationCenter.default.addObserver(
       forName: .AVPlayerItemDidPlayToEndTime,
       object: playerItem,
       queue: .main
-    ) { [weak self, weak managed] _ in
+    ) { [weak self, weak managed, weak playerItem] _ in
       guard let self,
         let managed,
         self.controllers[managed.id] === managed,
@@ -1388,6 +1864,10 @@ final class AVPlayerManager {
       else {
         return
       }
+      self.updateDroppedFrames(controllerId: managed.id, item: playerItem)
+      guard !managed.looping, managed.player.currentItem === playerItem else { return }
+      managed.wantsToPlay = false
+      self.autoPausedControllerIds.remove(managed.id)
       self.onState(managed.id, .completed, nil)
     }
   }
@@ -1427,7 +1907,9 @@ final class AVPlayerManager {
     var hasPlayingController = false
     for (controllerId, managed) in controllers {
       // Skip position updates for idle offscreen players.
+      resumeCustomPlaybackIfReady(managed)
       let isRendering = attachedRenderViews[controllerId] != nil
+        || textureAttachedControllerIds.contains(controllerId)
       let isPlaying = managed.player.timeControlStatus == .playing
       hasPlayingController = hasPlayingController || isPlaying
       guard isRendering || isPlaying else {
@@ -1453,6 +1935,8 @@ final class AVPlayerManager {
     }
     if hasPlayingController {
       noteSteadyPlayback()
+    } else {
+      adaptivePreloadPolicy.interruptPlayback()
     }
   }
 
@@ -1492,6 +1976,7 @@ final class AVPlayerManager {
   /// Accumulates access-log dropped frames into a lifetime total.
   private func updateDroppedFrames(controllerId: Int, item: AVPlayerItem?) {
     guard let item,
+      let managed = controllers[controllerId],
       var metrics = metricsByController[controllerId],
       let events = item.accessLog()?.events,
       !events.isEmpty
@@ -1503,8 +1988,9 @@ final class AVPlayerManager {
       partial + max(0, Int(event.numberOfDroppedVideoFrames))
     }
 
-    if total != metrics.droppedFrames {
-      metrics.droppedFrames = total
+    managed.droppedFrames.record(item: item, droppedFrames: total)
+    if managed.droppedFrames.total != metrics.droppedFrames {
+      metrics.droppedFrames = managed.droppedFrames.total
       metricsByController[controllerId] = metrics
       emitMetrics(controllerId)
     }
@@ -1516,7 +2002,7 @@ final class AVPlayerManager {
     if let player = pooledPlayers.popLast() {
       return player
     }
-    return AVQueuePlayer()
+    return makePlayer()
   }
 
   private func recycleOrReleasePlayer(_ player: AVQueuePlayer) {

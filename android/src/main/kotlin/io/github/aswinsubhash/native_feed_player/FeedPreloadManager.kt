@@ -9,6 +9,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.preload.DefaultPreloadManager
 import androidx.media3.exoplayer.source.preload.TargetPreloadStatusControl
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 /**
@@ -18,16 +19,20 @@ import kotlin.math.abs
  */
 @OptIn(UnstableApi::class)
 internal class FeedPreloadManager(
-    context: Context
+    context: Context,
+    /** False keeps preloading in memory and off the shared disk cache. */
+    private val cacheEnabled: Boolean = true
 ) {
     /** Selects memory or disk preloading by viewport distance. */
     private inner class DistanceBasedStatusControl :
         TargetPreloadStatusControl<Int, DefaultPreloadManager.PreloadStatus> {
         override fun getTargetPreloadStatus(rankingData: Int): DefaultPreloadManager.PreloadStatus {
-            return when (val distance = abs(rankingData - currentRank)) {
+            val rank = rankings[rankingData]?.rank
+                ?: return DefaultPreloadManager.PreloadStatus.PRELOAD_STATUS_NOT_PRELOADED
+            return when (val distance = abs(rank.toLong() - currentRank)) {
                 // The playing item is driven by its own player.
-                0 -> DefaultPreloadManager.PreloadStatus.PRELOAD_STATUS_NOT_PRELOADED
-                1 -> DefaultPreloadManager.PreloadStatus
+                0L -> DefaultPreloadManager.PreloadStatus.PRELOAD_STATUS_NOT_PRELOADED
+                1L -> DefaultPreloadManager.PreloadStatus
                     .specifiedRangeLoaded(FIRST_NEIGHBOUR_PRELOAD_MS)
                 else ->
                     if (distance <= maxPreloadDistance && cacheAvailable) {
@@ -42,10 +47,23 @@ internal class FeedPreloadManager(
         }
     }
 
-    private val cacheAvailable: Boolean = MediaCache.activeCache() != null
+    private val sharedCache = if (cacheEnabled) MediaCache.activeCache() else null
+    private val cacheAvailable: Boolean = sharedCache != null
+
+    val usesCache: Boolean get() = cacheAvailable
     private val builder: DefaultPreloadManager.Builder
     private val delegate: DefaultPreloadManager
-    private val addedItemsByIdentity = mutableMapOf<String, MediaItem>()
+    private data class Registration(val item: MediaItem, val rankingToken: Int)
+    private data class Ranking(val rank: Int, val order: Int)
+
+    private val addedItemsByIdentity = mutableMapOf<String, Registration>()
+    private val rankings = ConcurrentHashMap<Int, Ranking>()
+    private var nextRankingToken = 0
+    private val rankingComparator = object : DefaultPreloadManager.SimpleRankingDataComparator() {
+        override fun compare(first: Int, second: Int): Int {
+            return (rankings[first]?.order ?: Int.MAX_VALUE).compareTo(rankings[second]?.order ?: Int.MAX_VALUE)
+        }
+    }
 
     /** Sources that failed to build while they remain in the current preload window. */
     private val failedIdentities = mutableSetOf<String>()
@@ -59,6 +77,7 @@ internal class FeedPreloadManager(
     init {
         builder = DefaultPreloadManager.Builder(
             context.applicationContext,
+            rankingComparator,
             DistanceBasedStatusControl()
         )
             .setLoadControl(
@@ -72,7 +91,7 @@ internal class FeedPreloadManager(
                     .build()
             )
 
-        MediaCache.activeCache()?.let { builder.setCache(it) }
+        sharedCache?.let { builder.setCache(it) }
         delegate = builder.build()
     }
 
@@ -87,32 +106,40 @@ internal class FeedPreloadManager(
     fun sync(window: List<RegisteredSource>, visibleRank: Int) {
         currentRank = visibleRank
 
-        val wanted = window.associateBy { it.cacheIdentity }
+        val wanted = window.associateBy { it.requestIdentity }
         failedIdentities.retainAll(wanted.keys)
-        for ((identity, item) in addedItemsByIdentity.toList()) {
+        for ((identity, registration) in addedItemsByIdentity.toList()) {
             if (!wanted.containsKey(identity)) {
-                delegate.remove(item)
+                delegate.remove(registration.item)
+                rankings.remove(registration.rankingToken)
                 addedItemsByIdentity.remove(identity)
             }
         }
 
-        for (source in window) {
-            val identity = source.cacheIdentity
-            if (addedItemsByIdentity.containsKey(identity) || identity in failedIdentities) {
+        for ((order, source) in window.withIndex()) {
+            val identity = source.requestIdentity
+            val retained = addedItemsByIdentity[identity]
+            if (retained != null) {
+                rankings[retained.rankingToken] = Ranking(source.rank, order)
+                continue
+            }
+            if (identity in failedIdentities) {
                 continue
             }
             // A malformed or unsupported source must not crash the looper
             // callback; skip it and let the caller surface the failure.
             val mediaSource = try {
-                MediaCache.createMediaSource(source)
+                MediaCache.createMediaSource(source, cacheEnabled)
             } catch (error: Throwable) {
                 failedIdentities.add(identity)
                 onSourceFailed?.invoke(source, error)
                 continue
             }
             val item = mediaSource.mediaItem
-            delegate.add(mediaSource, source.rank)
-            addedItemsByIdentity[identity] = item
+            val token = nextRankingToken++
+            rankings[token] = Ranking(source.rank, order)
+            delegate.add(mediaSource, token)
+            addedItemsByIdentity[identity] = Registration(item, token)
         }
 
         delegate.setCurrentPlayingIndex(visibleRank)
@@ -121,13 +148,14 @@ internal class FeedPreloadManager(
 
     /** Returns the preloaded source for [source], if available. */
     fun mediaSourceFor(source: RegisteredSource): MediaSource? {
-        val item = addedItemsByIdentity[source.cacheIdentity] ?: return null
-        return delegate.getMediaSource(item)
+        val registration = addedItemsByIdentity[source.requestIdentity] ?: return null
+        return delegate.getMediaSource(registration.item)
     }
 
     fun reset() {
         delegate.reset()
         addedItemsByIdentity.clear()
+        rankings.clear()
         failedIdentities.clear()
     }
 
@@ -137,6 +165,7 @@ internal class FeedPreloadManager(
     fun release() {
         delegate.release()
         addedItemsByIdentity.clear()
+        rankings.clear()
     }
 
     private companion object {

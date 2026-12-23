@@ -8,6 +8,7 @@ import android.content.res.Configuration
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import androidx.lifecycle.ProcessLifecycleOwner
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.BinaryMessenger
 import java.util.concurrent.Executor
@@ -48,9 +49,9 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
     private val metricsEvents = BufferedStreamHandler<MetricsEvent>()
     private val videoSizeEvents = BufferedStreamHandler<VideoSizeEvent>()
     private val lifecycleEvents = BufferedStreamHandler<ControllerLifecycleEvent>()
+    private val recentReleases = LinkedHashMap<Int, ReleaseReasonMessage>()
 
-    /** Started-activity count used for foreground playback state. */
-    private var startedActivityCount = 0
+    private var foregroundObserver: AppForegroundObserver? = null
     private var activityCallbacks: Application.ActivityLifecycleCallbacks? = null
 
     private val textureViewPool = TextureViewPool(maxPoolSize = 8)
@@ -112,6 +113,8 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
             },
             onReleased = { controllerId, reason ->
                 releaseControllerOutputs(controllerId)
+                recentReleases[controllerId] = reason
+                if (recentReleases.size > 64) recentReleases.remove(recentReleases.keys.first())
                 lifecycleEvents.emit(
                     ControllerLifecycleEvent(
                         controllerId = controllerId.toLong(),
@@ -125,11 +128,13 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
             cacheExecutor = cacheExecutor ?: Executor { it.run() }
         )
 
-        // Share one process-wide cache across engines; the last detach
-        // releases the SimpleCache directory lock.
-        MediaCache.retain()
-
         registerActivityCallbacks(flutterPluginBinding.applicationContext)
+        foregroundObserver?.detach()
+        foregroundObserver = AppForegroundObserver(
+            lifecycle = ProcessLifecycleOwner.get().lifecycle,
+            onForeground = { exoPlayerManager?.onAppForegrounded() },
+            onBackground = { exoPlayerManager?.onAppBackgrounded() }
+        ).also { it.attach() }
 
         NativeFeedPlayerHostApi.setUp(
             binaryMessenger = flutterPluginBinding.binaryMessenger,
@@ -138,6 +143,8 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        foregroundObserver?.detach()
+        foregroundObserver = null
         unregisterActivityCallbacks()
         releaseTextureOutputs()
         textureOutputs = null
@@ -148,7 +155,7 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
         // Fail pending cache replies before the messenger goes away so Dart
         // futures resolve deterministically; late worker results are dropped.
         pendingCacheOperations.detach()
-        cacheExecutor?.shutdownNow()
+        cacheExecutor?.shutdown()
         cacheExecutor = null
         videoViews.clear()
         attachedControllerByViewId.clear()
@@ -160,7 +167,6 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
         lifecycleEvents.detach()
         NativeFeedPlayerHostApi.setUp(binaryMessenger = binding.binaryMessenger, api = null)
         binaryMessenger = null
-        MediaCache.release()
     }
 
     override fun initialize(config: FeedPlayerConfigMessage) {
@@ -210,39 +216,33 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
 
     override fun play(request: ControllerRequest) {
         val controllerId = request.controllerId.toInt()
-        if (controllerId > 0) {
-            managerOrThrow().play(controllerId)
-        }
+        managerForController(controllerId).play(controllerId)
     }
 
     override fun pause(request: ControllerRequest) {
         val controllerId = request.controllerId.toInt()
-        if (controllerId > 0) {
-            managerOrThrow().pause(controllerId)
-        }
+        managerForController(controllerId).pause(controllerId)
     }
 
     override fun seekTo(request: SeekRequest) {
         val controllerId = request.controllerId.toInt()
-        if (controllerId > 0) {
-            managerOrThrow().seekTo(controllerId, request.positionMs)
-        }
+        managerForController(controllerId).seekTo(controllerId, request.positionMs)
     }
 
     override fun setVolume(request: ControllerDoubleRequest) {
-        managerOrThrow().setVolume(request.controllerId.toInt(), request.value)
+        managerForController(request.controllerId.toInt()).setVolume(request.controllerId.toInt(), request.value)
     }
 
     override fun setMuted(request: ControllerFlagRequest) {
-        managerOrThrow().setMuted(request.controllerId.toInt(), request.value)
+        managerForController(request.controllerId.toInt()).setMuted(request.controllerId.toInt(), request.value)
     }
 
     override fun setPlaybackSpeed(request: ControllerDoubleRequest) {
-        managerOrThrow().setPlaybackSpeed(request.controllerId.toInt(), request.value)
+        managerForController(request.controllerId.toInt()).setPlaybackSpeed(request.controllerId.toInt(), request.value)
     }
 
     override fun setLooping(request: ControllerFlagRequest) {
-        managerOrThrow().setLooping(request.controllerId.toInt(), request.value)
+        managerForController(request.controllerId.toInt()).setLooping(request.controllerId.toInt(), request.value)
     }
 
     override fun setAudioPolicy(policy: AudioPolicyMessage) {
@@ -258,20 +258,15 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
         callback: (Result<Unit>) -> Unit
     ) {
         val manager = managerOrThrow()
-        val evictAll = request.sourceIds.isEmpty()
-        val sourceIdentities = manager.cacheIdentities(request.sourceIds)
-        runCacheOperation(callback) {
-            if (evictAll) {
-                MediaCache.evictAll()
-            } else {
-                sourceIdentities.forEach(MediaCache::evict)
-            }
+        val context = appContext ?: throw FlutterError("not_attached", "Plugin is not attached.", null)
+        val sourceIdentities = if (request.sourceIds.isEmpty()) null else manager.cacheIdentities(request.sourceIds).toSet()
+        runCacheOperation(callback) { token ->
+            MediaCache.evictCachedMedia(context, sourceIdentities) { pendingCacheOperations.isPending(token) }
         }
     }
 
     override fun clearMediaCache(callback: (Result<Unit>) -> Unit) {
-        managerOrThrow()
-        runCacheOperation(callback) { MediaCache.evictAll() }
+        evictCachedMedia(SourceIdsRequest(sourceIds = emptyList()), callback)
     }
 
     override fun cacheStatus(
@@ -279,8 +274,8 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
         callback: (Result<CacheStatusMessage>) -> Unit
     ) {
         val manager = managerOrThrow()
-        val sourceIdentity = manager.cacheIdentity(request.sourceId)
-        runCacheOperation(callback) { manager.cacheStatus(request.sourceId, sourceIdentity) }
+        val snapshot = manager.cacheStatusSnapshot(request.sourceId)
+        runCacheOperation(callback) { manager.cacheStatus(request.sourceId, snapshot) }
     }
 
     override fun cacheUsageBytes(callback: (Result<Long>) -> Unit) {
@@ -357,7 +352,7 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
 
     override fun disposeAll() {
         releaseTextureOutputs()
-        managerOrThrow().disposeAll()
+        managerOrThrow().disposeAll(ReleaseReasonMessage.DISPOSED)
         attachedControllerByViewId.clear()
     }
 
@@ -376,7 +371,7 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
 
     private fun <T> runCacheOperation(
         callback: (Result<T>) -> Unit,
-        operation: () -> T
+        operation: (Long) -> T
     ) {
         val executor = cacheExecutor
         if (executor == null) {
@@ -392,7 +387,8 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
         }
         try {
             executor.execute {
-                val result = runCatching(operation)
+                if (!pendingCacheOperations.isPending(token)) return@execute
+                val result = runCatching { operation(token) }
                 mainHandler.post {
                     // Deliver only if detach did not already fail this reply.
                     if (pendingCacheOperations.complete(token)) {
@@ -425,20 +421,8 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
         unregisterActivityCallbacks()
 
         val callbacks = object : Application.ActivityLifecycleCallbacks {
-            override fun onActivityStarted(activity: Activity) {
-                startedActivityCount += 1
-                if (startedActivityCount == 1) {
-                    exoPlayerManager?.onAppForegrounded()
-                }
-            }
-
-            override fun onActivityStopped(activity: Activity) {
-                startedActivityCount = (startedActivityCount - 1).coerceAtLeast(0)
-                if (startedActivityCount == 0) {
-                    exoPlayerManager?.onAppBackgrounded()
-                }
-            }
-
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
             override fun onActivityResumed(activity: Activity) = Unit
             override fun onActivityPaused(activity: Activity) = Unit
@@ -459,7 +443,6 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
         val application = appContext?.applicationContext as? Application
         activityCallbacks?.let { application?.unregisterActivityLifecycleCallbacks(it) }
         activityCallbacks = null
-        startedActivityCount = 0
     }
 
     private fun managerOrThrow(): ExoPlayerManager {
@@ -469,6 +452,12 @@ class NativeFeedPlayerPlugin : FlutterPlugin, ComponentCallbacks2, NativeFeedPla
                 "NativeFeedPlayerPlugin is not attached to a Flutter engine.",
                 null
             )
+    }
+
+    private fun managerForController(id: Int): ExoPlayerManager = managerOrThrow().also {
+        if (!it.hasController(id)) {
+            throw FlutterError("controller_released", "Controller $id is no longer active.", recentReleases[id])
+        }
     }
 
     private fun handleVideoViewCreated(viewId: Int, view: NativeVideoPlatformView) {
@@ -498,5 +487,6 @@ private fun FeedSourceMessage.toRegisteredSource(): RegisteredSource = Registere
     rank = rank.toInt(),
     kind = kind,
     headers = headers,
-    cacheKey = cacheKey
+    cacheKey = cacheKey,
+    trustedHeaderOrigins = trustedHeaderOrigins
 )

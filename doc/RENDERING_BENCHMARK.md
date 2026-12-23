@@ -45,23 +45,9 @@ Run each scenario on each device, once per render mode.
 
 ### 1. Functional and metric pass
 
-From `example/`:
-
-```bash
-flutter test integration_test/plugin_integration_test.dart \
-  -d <device-id> | tee benchmark_<device>_<mode>.log
-```
-
-Convert to a table:
-
-```bash
-dart run tool/benchmark_report.dart \
-  --log example/benchmark_<device>_<mode>.log \
-  --device "<device name>" \
-  --os "<os version>" \
-  --variant "<mode>" \
-  --out doc/device-matrix/<device>-<mode>.md
-```
+Follow the [benchmark workflow](BENCHMARK_WORKFLOW.md) once per device.
+The integration suite exercises both render modes in one run and the report
+lists them separately.
 
 ### 2. Scroll smoothness
 

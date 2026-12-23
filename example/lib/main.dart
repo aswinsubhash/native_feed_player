@@ -37,8 +37,7 @@ class _MyAppState extends State<MyApp> {
     ),
     const FeedSource(
       id: 'butterfly',
-      uri:
-          'https://flutter.github.io/assets-for-api-docs/assets/videos/butterfly.mp4',
+      uri: 'https://flutter.github.io/assets-for-api-docs/assets/videos/butterfly.mp4',
     ),
     const FeedSource(
       id: 'sintel',
@@ -46,8 +45,7 @@ class _MyAppState extends State<MyApp> {
     ),
     const FeedSource(
       id: 'hotel-pool',
-      uri:
-          'https://res.cloudinary.com/demo/video/upload/c_fill,h_1920,w_1080,g_auto/hotel_pool.mp4',
+      uri: 'https://res.cloudinary.com/demo/video/upload/c_fill,h_1920,w_1080,g_auto/hotel_pool.mp4',
     ),
     // Duplicate URI used to exercise source collapsing.
     const FeedSource(
@@ -57,8 +55,7 @@ class _MyAppState extends State<MyApp> {
     ),
     const FeedSource(
       id: 'butterfly-again',
-      uri:
-          'https://flutter.github.io/assets-for-api-docs/assets/videos/butterfly.mp4',
+      uri: 'https://flutter.github.io/assets-for-api-docs/assets/videos/butterfly.mp4',
     ),
   ];
 
@@ -110,7 +107,7 @@ class _MyAppState extends State<MyApp> {
     };
   }
 
-  Future<FeedController> _ensureController(int index) async {
+  Future<FeedController> _ensureController(int index, int token) async {
     final String sourceId = _sources[index].id;
     final FeedController? cached = _controllers[sourceId];
     if (cached != null && !cached.isReleased) {
@@ -120,7 +117,14 @@ class _MyAppState extends State<MyApp> {
     _controllers.remove(sourceId);
 
     final FeedController controller = await _player.controllerFor(sourceId);
+    if (!mounted) {
+      return controller;
+    }
     _controllers[sourceId] = controller;
+    if (token != _activationToken) {
+      // A newer activation may have finished its cleanup already.
+      await _disposeControllersOutside(_windowIndexes(_visibleIndex));
+    }
     return controller;
   }
 
@@ -144,31 +148,39 @@ class _MyAppState extends State<MyApp> {
 
   Future<void> _activate(int index) async {
     final int token = ++_activationToken;
+    bool isCurrent() => mounted && token == _activationToken;
     try {
       // Update scheduler ranking before creating controllers.
       await _player.setVisibleSource(_sources[index].id);
+      if (!isCurrent()) return;
 
       final Set<int> window = _windowIndexes(index);
-      await Future.wait(window.map(_ensureController));
+      await Future.wait(window.map((int i) => _ensureController(i, token)));
+      if (!isCurrent()) return;
       await _disposeControllersOutside(window);
-      if (!mounted || token != _activationToken) {
-        return;
-      }
+      if (!isCurrent()) return;
 
-      final FeedController controller = await _ensureController(index);
-      if (!mounted || token != _activationToken) {
-        return;
-      }
+      final FeedController controller = await _ensureController(index, token);
+      if (!isCurrent()) return;
 
-      await _bindStreams(controller);
+      await _bindStreams(controller, token);
+      if (!isCurrent()) return;
       for (final FeedController other in _controllers.values) {
         if (other.controllerId != controller.controllerId &&
             !other.isReleased) {
-          unawaited(other.pause());
+          unawaited(
+            other.pause().catchError((Object error, StackTrace stackTrace) {
+              if (error is! ControllerReleasedError) {
+                FlutterError.reportError(
+                  FlutterErrorDetails(exception: error, stack: stackTrace),
+                );
+              }
+            }),
+          );
         }
       }
       await controller.play();
-      if (mounted) {
+      if (isCurrent()) {
         setState(() {});
       }
     } on ControllerReleasedError {
@@ -181,14 +193,19 @@ class _MyAppState extends State<MyApp> {
     }
   }
 
-  Future<void> _bindStreams(FeedController controller) async {
-    await _stateSub?.cancel();
-    await _positionSub?.cancel();
-    await _metricsSub?.cancel();
+  Future<void> _bindStreams(FeedController controller, int token) async {
+    await Future.wait<void>(<Future<void>>[
+      if (_stateSub != null) _stateSub!.cancel(),
+      if (_positionSub != null) _positionSub!.cancel(),
+      if (_metricsSub != null) _metricsSub!.cancel(),
+    ]);
+    if (!mounted || token != _activationToken) return;
     _activeControllerId = controller.controllerId;
 
     bool isCurrent() =>
-        mounted && _activeControllerId == controller.controllerId;
+        mounted &&
+        token == _activationToken &&
+        _activeControllerId == controller.controllerId;
 
     _stateSub = controller.stateStream.listen(
       (PlaybackStatusUpdate update) {

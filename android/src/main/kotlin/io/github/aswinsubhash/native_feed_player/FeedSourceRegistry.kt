@@ -1,5 +1,6 @@
 package io.github.aswinsubhash.native_feed_player
 
+import java.util.TreeMap
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -11,7 +12,9 @@ internal data class RegisteredSource(
     val kind: FeedMediaKindMessage,
     val headers: Map<String, String>,
     /** Optional stable cache identity replacing [uri] in cache keys. */
-    val cacheKey: String? = null
+    val cacheKey: String? = null,
+    /** HTTPS origins besides the source's own that may receive [headers]. */
+    val trustedHeaderOrigins: List<String> = emptyList()
 )
 
 /** Viewport travel direction. */
@@ -20,6 +23,9 @@ internal enum class ScrollDirection { UNKNOWN, FORWARD, BACKWARD }
 /** Ordered sources keyed by stable ID with preload-window operations. */
 internal class FeedSourceRegistry {
     private val sourcesById = linkedMapOf<String, RegisteredSource>()
+    private val sourceIdsByRank = TreeMap<Int, MutableSet<String>>()
+    private val insertionOrder = mutableMapOf<String, Long>()
+    private var nextInsertionOrder = 0L
 
     var visibleSourceId: String? = null
         private set
@@ -31,10 +37,14 @@ internal class FeedSourceRegistry {
     val size: Int get() = sourcesById.size
 
     fun replaceAll(sources: List<RegisteredSource>) {
+        val previousVisibleId = visibleSourceId
         sourcesById.clear()
-        direction = ScrollDirection.UNKNOWN
+        sourceIdsByRank.clear()
+        insertionOrder.clear()
+        nextInsertionOrder = 0L
         append(sources)
-        if (visibleSourceId !in sourcesById.keys) {
+        if (previousVisibleId == null || previousVisibleId !in sourcesById.keys) {
+            direction = ScrollDirection.UNKNOWN
             visibleSourceId = lowestRankedId()
         }
     }
@@ -44,7 +54,12 @@ internal class FeedSourceRegistry {
             if (source.uri.isBlank()) {
                 continue
             }
+            sourcesById[source.id]?.let(::removeFromRankIndex)
+            if (source.id !in insertionOrder) {
+                insertionOrder[source.id] = nextInsertionOrder++
+            }
             sourcesById[source.id] = source
+            sourceIdsByRank.getOrPut(source.rank) { linkedSetOf() }.add(source.id)
         }
         if (visibleSourceId == null) {
             visibleSourceId = lowestRankedId()
@@ -53,7 +68,8 @@ internal class FeedSourceRegistry {
 
     fun remove(ids: Collection<String>) {
         for (id in ids) {
-            sourcesById.remove(id)
+            sourcesById.remove(id)?.let(::removeFromRankIndex)
+            insertionOrder.remove(id)
         }
         if (visibleSourceId !in sourcesById.keys) {
             visibleSourceId = lowestRankedId()
@@ -63,6 +79,9 @@ internal class FeedSourceRegistry {
 
     fun clear() {
         sourcesById.clear()
+        sourceIdsByRank.clear()
+        insertionOrder.clear()
+        nextInsertionOrder = 0L
         visibleSourceId = null
         direction = ScrollDirection.UNKNOWN
     }
@@ -91,7 +110,14 @@ internal class FeedSourceRegistry {
     fun distanceFromVisible(id: String): Int? {
         val rank = sourcesById[id]?.rank ?: return null
         val visibleRank = visibleRank() ?: return null
-        return abs(rank - visibleRank)
+        return abs(rank.toLong() - visibleRank).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    /** Whether the source is unknown or beyond the given feed positions. */
+    fun isOutsideWindow(id: String, ahead: Int, behind: Int): Boolean {
+        val rank = sourcesById[id]?.rank ?: return true
+        val visibleRank = visibleRank() ?: return true
+        return rank.toLong() - visibleRank !in -behind.toLong()..ahead.toLong()
     }
 
     /**
@@ -101,20 +127,28 @@ internal class FeedSourceRegistry {
     fun preloadWindow(ahead: Int, behind: Int, scale: Double = 1.0): List<RegisteredSource> {
         val visibleRank = visibleRank() ?: return emptyList()
 
-        val forwardBudget = if (direction == ScrollDirection.BACKWARD) behind else ahead
-        val backwardBudget = if (direction == ScrollDirection.BACKWARD) ahead else behind
+        val (forwardBudget, backwardBudget) = windowBudgets(ahead, behind)
         val scaledForward = scaleBudget(forwardBudget, scale)
         val scaledBackward = scaleBudget(backwardBudget, scale)
 
+        val lowerRank = (visibleRank.toLong() - scaledBackward).coerceAtLeast(Int.MIN_VALUE.toLong()).toInt()
+        val upperRank = (visibleRank.toLong() + scaledForward).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val seenIdentities = mutableSetOf<String>()
-        return sourcesById.values
-            .filter { source ->
-                val delta = source.rank - visibleRank
-                delta in -scaledBackward..scaledForward
-            }
-            .sortedBy { source -> abs(source.rank - visibleRank) }
-            .filter { source -> seenIdentities.add(source.cacheIdentity) }
+        return sourceIdsByRank.subMap(lowerRank, true, upperRank, true).values
+            .asSequence()
+            .flatMap { it.asSequence() }
+            .mapNotNull { sourcesById[it] }
+            .sortedWith(compareBy<RegisteredSource>(
+                { abs(it.rank.toLong() - visibleRank) },
+                { if (direction == ScrollDirection.BACKWARD) it.rank.toLong() else -it.rank.toLong() },
+                { insertionOrder.getValue(it.id) }
+            ))
+            .filter { source -> seenIdentities.add(source.requestIdentity) }
+            .toList()
     }
+
+    fun windowBudgets(ahead: Int, behind: Int): Pair<Int, Int> =
+        if (direction == ScrollDirection.BACKWARD) behind to ahead else ahead to behind
 
     /** Scales a preload budget without excluding the visible source. */
     private fun scaleBudget(budget: Int, scale: Double): Int {
@@ -130,9 +164,17 @@ internal class FeedSourceRegistry {
         sourceKind: FeedMediaKindMessage
     ): Boolean {
         val source = sourcesById[sourceId] ?: return true
-        return source.cacheIdentity != sourceIdentity || source.kind != sourceKind
+        return source.requestIdentity != sourceIdentity || source.kind != sourceKind
+    }
+
+    private fun removeFromRankIndex(source: RegisteredSource) {
+        val ids = sourceIdsByRank[source.rank] ?: return
+        ids.remove(source.id)
+        if (ids.isEmpty()) {
+            sourceIdsByRank.remove(source.rank)
+        }
     }
 
     private fun lowestRankedId(): String? =
-        sourcesById.values.minByOrNull { it.rank }?.id
+        sourceIdsByRank.firstEntry()?.value?.minByOrNull { insertionOrder.getValue(it) }
 }

@@ -39,10 +39,15 @@ class NativeVideoView extends StatefulWidget {
 
 class _NativeVideoViewState extends State<NativeVideoView> {
   static const String _viewType = 'native_feed_player/video_view';
+  static final Expando<_OutputBinding> _bindings = Expando<_OutputBinding>();
+
+  _OutputBinding _bindingFor(FeedController controller) =>
+      _bindings[controller] ??= _OutputBinding();
 
   // A GlobalKey keeps the platform view alive when the tree changes shape
   // around it (bare view -> FittedBox/SizedBox once the size is known).
   GlobalKey _platformViewKey = GlobalKey();
+  final Object _outputOwner = Object();
   int? _viewId;
   int? _textureId;
   int? _attachedViewId;
@@ -233,46 +238,77 @@ class _NativeVideoViewState extends State<NativeVideoView> {
         (mode == RenderMode.texture || _attachedViewId == viewId);
     if (!attachmentMatches || controller.isReleased) {
       await _detachCurrent();
-    } else {
-      return;
     }
 
     if (!_isCurrent(generation, controller, mode, viewId)) {
       return;
     }
 
-    if (mode == RenderMode.texture) {
-      final int textureId = await controller.platform.attachTexture(
-        controller.controllerId,
-      );
-      if (!_isCurrent(generation, controller, mode, viewId)) {
-        await controller.platform.detachTexture(controller.controllerId);
-        return;
-      }
-      _attachedController = controller;
-      _attachedMode = mode;
-      _attachedViewId = null;
-      setState(() => _textureId = textureId);
-      return;
-    }
-
-    if (viewId == null) {
+    if (mode == RenderMode.platformView && viewId == null) {
       // Attach after the platform view is created.
       return;
     }
-    await controller.platform.attachView(
-      controllerId: controller.controllerId,
-      viewId: viewId,
-    );
-    if (!_isCurrent(generation, controller, mode, viewId)) {
-      await controller.platform.detachView(
-        controllerId: controller.controllerId,
-      );
-      return;
-    }
-    _attachedController = controller;
-    _attachedMode = mode;
-    _attachedViewId = viewId;
+    final _OutputBinding binding = _bindingFor(controller);
+    await binding.run(() async {
+      if (!_isCurrent(generation, controller, mode, viewId)) {
+        return;
+      }
+      if (attachmentMatches && binding.owner != null) {
+        // This view is already attached or waiting for the current owner
+        // to release its output.
+        return;
+      }
+      final RenderMode? previousMode = binding.mode;
+      if (binding.owner != null &&
+          previousMode != null &&
+          previousMode != mode) {
+        await _detachOutput(controller, previousMode);
+        binding.owner = null;
+        binding.mode = null;
+      }
+      if (!_isCurrent(generation, controller, mode, viewId)) {
+        binding.restoreIfVacant();
+        return;
+      }
+      try {
+        int? textureId;
+        if (mode == RenderMode.texture) {
+          textureId = await controller.platform.attachTexture(
+            controller.controllerId,
+          );
+        } else {
+          await controller.platform.attachView(
+            controllerId: controller.controllerId,
+            viewId: viewId!,
+          );
+        }
+        binding.owner = _outputOwner;
+        binding.mode = mode;
+        if (!_isCurrent(generation, controller, mode, viewId)) {
+          try {
+            await _detachOutput(controller, mode);
+          } finally {
+            binding.forget(_outputOwner);
+          }
+          return;
+        }
+        binding.remember(_outputOwner, _scheduleReconcile);
+        _attachedController = controller;
+        _attachedMode = mode;
+        _attachedViewId = viewId;
+        if (mode == RenderMode.texture) {
+          setState(() => _textureId = textureId);
+        }
+      } catch (_) {
+        binding.forget(_outputOwner);
+        if (attachmentMatches) {
+          _attachedController = null;
+          _attachedMode = null;
+          _attachedViewId = null;
+        }
+        rethrow;
+      }
+    });
   }
 
   bool _isCurrent(
@@ -295,31 +331,35 @@ class _NativeVideoViewState extends State<NativeVideoView> {
     if (controller == null || mode == null) {
       return;
     }
-    if (mode == RenderMode.texture) {
-      await controller.platform.detachTexture(controller.controllerId);
-    } else {
-      await controller.platform.detachView(
-        controllerId: controller.controllerId,
-      );
-    }
-    if (identical(_attachedController, controller) && _attachedMode == mode) {
-      _attachedController = null;
-      _attachedMode = null;
-      _attachedViewId = null;
-    }
+    final _OutputBinding binding = _bindingFor(controller);
+    _attachedController = null;
+    _attachedMode = null;
+    _attachedViewId = null;
+    await binding.run(() async {
+      try {
+        if (identical(binding.owner, _outputOwner)) {
+          await _detachOutput(controller, mode);
+        }
+      } catch (error, stackTrace) {
+        // Report here so the failure cannot block the next attachment.
+        _reportAsyncError(error, stackTrace, 'detaching the video output');
+      } finally {
+        binding.forget(_outputOwner);
+      }
+    });
   }
 
-  void _onPlatformViewCreated(
-    int viewId,
-    int generation,
-    FeedController controller,
-  ) {
+  Future<void> _detachOutput(FeedController controller, RenderMode mode) {
+    return mode == RenderMode.texture
+        ? controller.platform.detachTexture(controller.controllerId)
+        : controller.platform.detachView(controllerId: controller.controllerId);
+  }
+
+  void _onPlatformViewCreated(int viewId, GlobalKey key) {
     if (!mounted ||
         _disposed ||
-        generation != _generation ||
-        !identical(widget.controller, controller) ||
-        widget.renderMode != RenderMode.platformView ||
-        controller.isReleased) {
+        !identical(_platformViewKey, key) ||
+        _usesTexture) {
       return;
     }
     _generation += 1;
@@ -350,28 +390,27 @@ class _NativeVideoViewState extends State<NativeVideoView> {
           : Texture(textureId: textureId);
     }
 
-    final int generation = _generation;
-    final FeedController controller = widget.controller;
+    final GlobalKey key = _platformViewKey;
     switch (defaultTargetPlatform) {
       case TargetPlatform.android:
         // Android renders through a TextureView scaled by the FittedBox
         // above, so unlike iOS there is no native fit to forward and no
         // reason to recreate the platform view when the fit changes.
         return AndroidView(
-          key: _platformViewKey,
+          key: key,
           viewType: _viewType,
           creationParamsCodec: const StandardMessageCodec(),
           onPlatformViewCreated: (int viewId) =>
-              _onPlatformViewCreated(viewId, generation, controller),
+              _onPlatformViewCreated(viewId, key),
         );
       case TargetPlatform.iOS:
         return UiKitView(
-          key: _platformViewKey,
+          key: key,
           viewType: _viewType,
           creationParams: <String, Object>{'fit': _effectiveFit.name},
           creationParamsCodec: const StandardMessageCodec(),
           onPlatformViewCreated: (int viewId) =>
-              _onPlatformViewCreated(viewId, generation, controller),
+              _onPlatformViewCreated(viewId, key),
         );
       case TargetPlatform.fuchsia:
       case TargetPlatform.linux:
@@ -411,5 +450,38 @@ class _NativeVideoViewState extends State<NativeVideoView> {
         ],
       ),
     );
+  }
+}
+
+class _OutputBinding {
+  Object? owner;
+  RenderMode? mode;
+  final Map<Object, VoidCallback> _previousOwners = <Object, VoidCallback>{};
+  Future<void> _queue = Future<void>.value();
+
+  void remember(Object owner, VoidCallback restore) {
+    _previousOwners.remove(owner);
+    _previousOwners[owner] = restore;
+  }
+
+  void forget(Object owner) {
+    _previousOwners.remove(owner);
+    if (identical(owner, this.owner)) {
+      this.owner = null;
+      mode = null;
+    }
+    restoreIfVacant();
+  }
+
+  void restoreIfVacant() {
+    if (owner == null) {
+      _previousOwners.values.lastOrNull?.call();
+    }
+  }
+
+  Future<void> run(Future<void> Function() operation) {
+    final Future<void> result = _queue.then((_) => operation());
+    _queue = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return result;
   }
 }

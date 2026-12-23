@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:native_feed_player/native_feed_player.dart';
 
@@ -70,6 +71,59 @@ void main() {
       await expectation;
     },
   );
+
+  test('first frame future identity is stable within an error zone', () async {
+    final FeedController controller = await player.controllerFor('a');
+    final Future<Duration> first = controller.firstFrameRendered;
+    expect(controller.firstFrameRendered, same(first));
+    runZoned(() {
+      expect(controller.firstFrameRendered, same(first));
+    });
+    final Future<void> failure = expectLater(
+      first,
+      throwsA(isA<ControllerReleasedError>()),
+    );
+    controller.markReleased(ControllerReleaseReason.disposed);
+    await failure;
+    expect(controller.firstFrameRendered, same(first));
+  });
+
+  for (final bool releasedBeforeListen in <bool>[false, true]) {
+    test(
+      'first frame release reaches its listener error zone (late=$releasedBeforeListen)',
+      () async {
+        late FeedController controller;
+        final List<Object> creatorErrors = <Object>[];
+        final List<Object> listenerErrors = <Object>[];
+        final Completer<Object> observed = Completer<Object>();
+        runZonedGuarded(() {
+          controller = FeedController(
+            controllerId: 99,
+            sourceId: 'cross-zone',
+            platform: platform,
+          );
+        }, (Object error, StackTrace _) => creatorErrors.add(error));
+        if (releasedBeforeListen) {
+          controller.markReleased(ControllerReleaseReason.evicted);
+          await Future<void>.delayed(Duration.zero);
+        }
+        runZonedGuarded(() {
+          controller.firstFrameRendered.then<void>(
+            (_) => observed.complete(StateError('Unexpected frame')),
+            onError: (Object error, StackTrace _) => observed.complete(error),
+          );
+        }, (Object error, StackTrace _) => listenerErrors.add(error));
+        if (!releasedBeforeListen) {
+          controller.markReleased(ControllerReleaseReason.evicted);
+        }
+        await Future<void>.delayed(Duration.zero);
+        expect(creatorErrors, isEmpty);
+        expect(listenerErrors, isEmpty);
+        expect(observed.isCompleted, isTrue);
+        expect(await observed.future, isA<ControllerReleasedError>());
+      },
+    );
+  }
 
   testWidgets('attaches a texture and renders it', (WidgetTester tester) async {
     final FeedController controller = await player.controllerFor('a');
@@ -268,6 +322,135 @@ void main() {
     ]);
   });
 
+  testWidgets('a stale widget cannot detach a replacement output', (
+    WidgetTester tester,
+  ) async {
+    final FeedController controller = await player.controllerFor('a');
+    Widget output(String key) => NativeVideoView(
+      key: ValueKey<String>(key),
+      controller: controller,
+      renderMode: RenderMode.texture,
+    );
+    Widget scene({required bool old, required bool replacement}) => MaterialApp(
+      home: Stack(
+        children: <Widget>[
+          if (old)
+            Positioned.fill(
+              key: const ValueKey<String>('old'),
+              child: output('old'),
+            ),
+          if (replacement)
+            Positioned.fill(
+              key: const ValueKey<String>('replacement'),
+              child: output('replacement'),
+            ),
+        ],
+      ),
+    );
+
+    await tester.pumpWidget(scene(old: true, replacement: false));
+    await tester.pump();
+    await tester.pumpWidget(scene(old: true, replacement: true));
+    await tester.pump();
+    final int detachments = platform.detachedTextureControllerIds.length;
+    await tester.pumpWidget(scene(old: false, replacement: true));
+    await tester.pump();
+
+    expect(platform.detachedTextureControllerIds, hasLength(detachments));
+    expect(find.byType(Texture), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    expect(platform.detachedTextureControllerIds, hasLength(detachments + 1));
+  });
+
+  testWidgets('disposing a replacement restores the previous output', (
+    WidgetTester tester,
+  ) async {
+    final FeedController controller = await player.controllerFor('a');
+    Widget scene({required bool replacement}) => MaterialApp(
+      home: Stack(
+        children: <Widget>[
+          NativeVideoView(
+            controller: controller,
+            renderMode: RenderMode.texture,
+          ),
+          if (replacement)
+            NativeVideoView(
+              controller: controller,
+              renderMode: RenderMode.texture,
+            ),
+        ],
+      ),
+    );
+
+    await tester.pumpWidget(scene(replacement: false));
+    await tester.pumpWidget(scene(replacement: true));
+    await tester.pump();
+    expect(platform.attachedTextureControllerIds, hasLength(2));
+
+    await tester.pumpWidget(scene(replacement: false));
+    await tester.pumpAndSettle();
+    expect(platform.attachmentOperations, <String>[
+      'attachTexture:${controller.controllerId}',
+      'attachTexture:${controller.controllerId}',
+      'detachTexture:${controller.controllerId}',
+      'attachTexture:${controller.controllerId}',
+    ]);
+    expect(find.byType(Texture), findsOneWidget);
+  });
+
+  testWidgets('a failed detach does not block the next controller', (
+    WidgetTester tester,
+  ) async {
+    final FeedController a = await player.controllerFor('a');
+    final FeedController b = await player.controllerFor('b');
+    await tester.pumpWidget(await wrap(a));
+    await tester.pump();
+    final Completer<void> detachment = Completer<void>();
+    platform.nextDetachTexture = detachment;
+    await tester.pumpWidget(await wrap(b));
+    await tester.pump();
+    detachment.completeError(StateError('detach failed'));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isA<StateError>());
+    expect(platform.attachedTextureControllerIds.last, b.controllerId);
+    expect(find.byType(Texture), findsOneWidget);
+  });
+
+  testWidgets(
+    'replacement widgets serialize in-flight controller attachments',
+    (WidgetTester tester) async {
+      final FeedController controller = await player.controllerFor('a');
+      final Completer<int> attachment = Completer<int>();
+      platform.nextAttachTexture = attachment;
+      Widget scene(String key) => MaterialApp(
+        home: NativeVideoView(
+          key: ValueKey<String>(key),
+          controller: controller,
+          renderMode: RenderMode.texture,
+        ),
+      );
+
+      await tester.pumpWidget(scene('old'));
+      await tester.pump();
+      await tester.pumpWidget(scene('replacement'));
+      await tester.pump();
+      expect(platform.attachedTextureControllerIds, hasLength(1));
+
+      attachment.complete(1001);
+      await tester.pump();
+      await tester.pump();
+
+      expect(platform.attachmentOperations, <String>[
+        'attachTexture:${controller.controllerId}',
+        'detachTexture:${controller.controllerId}',
+        'attachTexture:${controller.controllerId}',
+      ]);
+      expect(find.byType(Texture), findsOneWidget);
+    },
+  );
+
   testWidgets('changing render mode rebinds the same controller', (
     WidgetTester tester,
   ) async {
@@ -452,6 +635,49 @@ void main() {
       expect(tester.element(find.byType(AndroidView)), same(original));
       expect(platform.detachedViewControllerIds, isEmpty);
     } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('Android creation attaches the latest controller after a swap', (
+    WidgetTester tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    final Completer<int> creation = Completer<int>();
+    int created = 0;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform_views,
+      (MethodCall call) async {
+        if (call.method == 'create') {
+          created++;
+          return creation.future;
+        }
+        return null;
+      },
+    );
+    try {
+      final FeedController a = await player.controllerFor('a');
+      final FeedController b = await player.controllerFor('b');
+      Widget view(FeedController controller) => MaterialApp(
+        home: NativeVideoView(
+          controller: controller,
+          renderMode: RenderMode.platformView,
+        ),
+      );
+      await tester.pumpWidget(view(a));
+      await tester.pump();
+      expect(created, 1);
+      await tester.pumpWidget(view(b));
+      creation.complete(9);
+      await tester.pumpAndSettle();
+      await tester.pump();
+      expect(created, 1);
+      expect(platform.attachedViewControllerIds, <int>[b.controllerId]);
+    } finally {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform_views,
+        null,
+      );
       debugDefaultTargetPlatformOverride = null;
     }
   });

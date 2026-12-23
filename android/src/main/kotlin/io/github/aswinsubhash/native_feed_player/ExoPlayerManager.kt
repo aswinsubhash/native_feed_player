@@ -23,13 +23,13 @@ import java.util.concurrent.Executor
 /** Time-based adaptive policy that ignores isolated stalls and recovers only after stability. */
 internal class AdaptivePreloadPolicy {
     private val recentRebuffersMs = ArrayDeque<Long>()
-    private var lastInstabilityMs: Long? = null
+    private var stableSinceMs: Long? = null
 
     var scale: Double = 1.0
         private set
 
     fun recordRebuffer(nowMs: Long): Boolean {
-        lastInstabilityMs = nowMs
+        stableSinceMs = null
         while (recentRebuffersMs.isNotEmpty() &&
             nowMs - recentRebuffersMs.first() > REBUFFER_WINDOW_MS
         ) {
@@ -49,28 +49,36 @@ internal class AdaptivePreloadPolicy {
     }
 
     fun recordSteadyPlayback(nowMs: Long): Boolean {
-        val lastInstability = lastInstabilityMs ?: return false
-        if (scale >= 1.0 || nowMs - lastInstability < RECOVERY_INTERVAL_MS) {
+        val since = stableSinceMs
+        if (since == null) {
+            stableSinceMs = nowMs
+            return false
+        }
+        if (scale >= 1.0 || nowMs - since < RECOVERY_INTERVAL_MS) {
             return false
         }
         scale = (scale * 2).coerceAtMost(1.0)
-        lastInstabilityMs = nowMs
+        stableSinceMs = nowMs
         recentRebuffersMs.clear()
         return true
     }
 
-    fun forceMinimum(nowMs: Long): Boolean {
+    fun forceMinimum(): Boolean {
         val changed = scale != MIN_SCALE
         scale = MIN_SCALE
-        lastInstabilityMs = nowMs
+        stableSinceMs = null
         recentRebuffersMs.clear()
         return changed
     }
 
     fun reset() {
         scale = 1.0
-        lastInstabilityMs = null
+        stableSinceMs = null
         recentRebuffersMs.clear()
+    }
+
+    fun interruptPlayback() {
+        stableSinceMs = null
     }
 
     internal companion object {
@@ -160,11 +168,27 @@ internal class ExoPlayerManager(
     private var muted = false
     private var volume = 1.0f
     private var handleAudioFocus = true
+    private var cacheEnabled = false
+    private val mediaAudioAttributes = AudioAttributes.Builder()
+        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+        .setUsage(C.USAGE_MEDIA)
+        .build()
+
+    /** Test seam: observes audio-focus decisions without a platform audio manager. */
+    @VisibleForTesting
+    internal var applyAudioAttributes: (ExoPlayer, AudioAttributes, Boolean) -> Unit =
+        { player, attributes, handleFocus -> player.setAudioAttributes(attributes, handleFocus) }
+
+    /** Test seam: observes every player handed to a controller attempt. */
+    @VisibleForTesting
+    internal var onPlayerObtained: ((ExoPlayer) -> Unit)? = null
 
     /** Controllers paused by backgrounding, to be resumed on return. */
     private val autoPausedControllerIds = mutableSetOf<Int>()
+    private var isAppBackgrounded = false
     private var visibleGeneration = 0L
     private var preloadGeneration = 0
+    private var preloadsSuspended = false
     private var tickerRunning = false
 
     /** Preload-window multiplier reduced under clustered stalls or memory pressure. */
@@ -186,8 +210,19 @@ internal class ExoPlayerManager(
     internal fun playerFor(controllerId: Int): ExoPlayer? =
         managedPlayers[controllerId]?.player
 
+    fun hasController(controllerId: Int): Boolean = managedPlayers.containsKey(controllerId)
+
     @VisibleForTesting
     internal fun scheduledPreloadCount(): Int = preloadManager?.sourceCount() ?: 0
+
+    @VisibleForTesting
+    internal fun pooledPlayerCount(): Int = recycledPlayers.size
+
+    @VisibleForTesting
+    internal fun trackedPreloadPlayerCount(): Int = playersFromPreloadManager.size
+
+    @VisibleForTesting
+    internal fun preloadManagerUsesCache(): Boolean? = preloadManager?.usesCache
 
     private val positionTicker = object : Runnable {
         override fun run() {
@@ -201,7 +236,7 @@ internal class ExoPlayerManager(
     }
 
     fun initialize(config: FeedPlayerConfigMessage) {
-        resetSession(ReleaseReasonMessage.DISPOSED)
+        resetSession(ReleaseReasonMessage.DISPOSED, keepCache = config.cache.enabled)
         maxActivePlayers = maxOf(1, config.maxActivePlayers.toInt())
         preloadAhead = maxOf(0, config.preloadAhead.toInt())
         preloadBehind = maxOf(0, config.preloadBehind.toInt())
@@ -210,29 +245,28 @@ internal class ExoPlayerManager(
         applyAudioPolicy(config.audio)
         // Preloading does not retain players.
         maxTotalPlayers = maxActivePlayers * 2
-
-        MediaCache.configure(
-            context = appContext,
-            enabled = config.cache.enabled,
-            maxBytes = config.cache.maxBytes,
-            executor = cacheExecutor
-        )
+        if (config.cache.enabled) {
+            if (!cacheEnabled) {
+                MediaCache.retain()
+                cacheEnabled = true
+            }
+            MediaCache.configure(appContext, config.cache.maxBytes, cacheExecutor)
+        }
 
         // Rebuild shared Media3 components for the new configuration. The
-        // preload manager needs the final cache state, so it is built exactly
-        // when the background configure attempt settles — however long that
-        // takes — instead of blocking here or guessing with a timeout.
+        // Enabled sessions wait for the final cache state; disabled sessions
+        // can build independently of another session's cache opening.
         releaseAllPooledPlayers()
         preloadManager?.release()
         preloadManager = null
         preloadManagerGeneration += 1
         val managerGeneration = preloadManagerGeneration
-        MediaCache.onReady(cacheExecutor) { _ ->
+        fun scheduleManagerBuild() {
             handler.post {
                 if (managerGeneration != preloadManagerGeneration || preloadManager != null) {
                     return@post
                 }
-                preloadManager = FeedPreloadManager(appContext)
+                preloadManager = FeedPreloadManager(appContext, cacheEnabled)
                     .apply {
                         setMaxPreloadDistance(maxOf(preloadAhead, preloadBehind))
                         onSourceFailed = { source, error ->
@@ -250,6 +284,11 @@ internal class ExoPlayerManager(
                 schedulePreloadWindow()
             }
         }
+        if (cacheEnabled) {
+            MediaCache.onReady(cacheExecutor) { _ -> scheduleManagerBuild() }
+        } else {
+            scheduleManagerBuild()
+        }
 
         enforceVisibleWindowEviction()
         schedulePreloadWindow()
@@ -265,12 +304,12 @@ internal class ExoPlayerManager(
         }
         preloadManager?.reset()
         enforceVisibleWindowEviction()
-        schedulePreloadWindow()
+        schedulePreloadWindow(resume = true)
     }
 
     fun appendSources(sources: List<RegisteredSource>) {
         registry.append(sources)
-        schedulePreloadWindow()
+        schedulePreloadWindow(resume = true)
     }
 
     fun removeSources(sourceIds: List<String>) {
@@ -284,7 +323,7 @@ internal class ExoPlayerManager(
                 releaseController(controllerId, ReleaseReasonMessage.DISPOSED)
             }
         }
-        schedulePreloadWindow()
+        schedulePreloadWindow(resume = true)
     }
 
     fun createController(
@@ -309,28 +348,20 @@ internal class ExoPlayerManager(
         player.addListener(listener)
         player.addAnalyticsListener(analyticsListener)
         player.repeatMode = if (looping) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-        player.volume = if (muted) 0f else volume
-        player.setAudioAttributes(
-            AudioAttributes.Builder()
-                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-                .setUsage(C.USAGE_MEDIA)
-                .build(),
-            handleAudioFocus
-        )
-        // Keep the CPU awake only for audible playback.
-        player.setWakeMode(if (muted) C.WAKE_MODE_NONE else C.WAKE_MODE_NETWORK)
 
-        managedPlayers[controllerId] = ManagedPlayer(
+        val managed = ManagedPlayer(
             player = player,
             listener = listener,
             analyticsListener = analyticsListener,
             sourceId = sourceId,
-            sourceIdentity = source.cacheIdentity,
+            sourceIdentity = source.requestIdentity,
             sourceKind = source.kind,
             targetVolume = volume,
             isMuted = muted,
             createdAtVisibleGeneration = visibleGeneration
         )
+        applyAudio(managed)
+        managedPlayers[controllerId] = managed
         creationOrder.addLast(controllerId)
         attachedTextureByController[controllerId]?.let { player.setVideoTextureView(it) }
         surfaceByController[controllerId]?.let { player.setVideoSurface(it) }
@@ -343,7 +374,7 @@ internal class ExoPlayerManager(
         }
 
         if (autoPlay) {
-            player.playWhenReady = true
+            play(controllerId)
         }
 
         emitMetrics(controllerId)
@@ -351,12 +382,18 @@ internal class ExoPlayerManager(
         // Apply eviction after controller registration.
         enforceVisibleWindowEviction()
         enforceTotalPlayerBudget(protectedControllerId = controllerId)
-        schedulePreloadWindow()
+        schedulePreloadWindow(resume = true)
     }
 
     fun play(controllerId: Int) {
-        autoPausedControllerIds.remove(controllerId)
-        managedPlayers[controllerId]?.player?.play()
+        val player = managedPlayers[controllerId]?.player ?: return
+        if (isAppBackgrounded) {
+            autoPausedControllerIds.add(controllerId)
+            player.pause()
+        } else {
+            autoPausedControllerIds.remove(controllerId)
+            player.play()
+        }
     }
 
     fun setVolume(controllerId: Int, value: Double) {
@@ -368,8 +405,7 @@ internal class ExoPlayerManager(
     fun setMuted(controllerId: Int, value: Boolean) {
         val managed = managedPlayers[controllerId] ?: return
         managed.isMuted = value
-        managed.player.volume = if (value) 0f else managed.targetVolume
-        managed.player.setWakeMode(if (value) C.WAKE_MODE_NONE else C.WAKE_MODE_NETWORK)
+        applyAudio(managed)
     }
 
     fun setPlaybackSpeed(controllerId: Int, speed: Double) {
@@ -386,26 +422,30 @@ internal class ExoPlayerManager(
     fun applyAudioPolicy(policy: AudioPolicyMessage) {
         muted = policy.muted
         volume = policy.volume.toFloat().coerceIn(0f, 1f)
-        handleAudioFocus = policy.handleAudioFocus && !policy.muted
-
-        val attributes = AudioAttributes.Builder()
-            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-            .setUsage(C.USAGE_MEDIA)
-            .build()
+        handleAudioFocus = policy.handleAudioFocus
 
         for (managed in managedPlayers.values) {
             managed.targetVolume = volume
             managed.isMuted = muted
-            managed.player.setAudioAttributes(attributes, handleAudioFocus)
-            managed.player.volume = if (muted) 0f else volume
-            managed.player.setWakeMode(if (muted) C.WAKE_MODE_NONE else C.WAKE_MODE_NETWORK)
+            applyAudio(managed)
         }
+    }
+
+    /** Muted controllers never hold audio focus; audible ones follow the requested policy. */
+    private fun applyAudio(managed: ManagedPlayer) {
+        val player = managed.player
+        applyAudioAttributes(player, mediaAudioAttributes, handleAudioFocus && !managed.isMuted)
+        player.volume = if (managed.isMuted) 0f else managed.targetVolume
+        // Keep the CPU awake only for audible playback.
+        player.setWakeMode(if (managed.isMuted) C.WAKE_MODE_NONE else C.WAKE_MODE_NETWORK)
     }
 
     /** Pauses active players until the app returns to the foreground. */
     fun onAppBackgrounded() {
+        isAppBackgrounded = true
+        adaptivePreloadPolicy.interruptPlayback()
         for ((controllerId, managed) in managedPlayers) {
-            if (managed.player.isPlaying) {
+            if (managed.player.playWhenReady) {
                 autoPausedControllerIds.add(controllerId)
                 managed.player.pause()
             }
@@ -413,6 +453,7 @@ internal class ExoPlayerManager(
     }
 
     fun onAppForegrounded() {
+        isAppBackgrounded = false
         for (controllerId in autoPausedControllerIds.toList()) {
             managedPlayers[controllerId]?.player?.play()
         }
@@ -422,6 +463,9 @@ internal class ExoPlayerManager(
     fun pause(controllerId: Int) {
         autoPausedControllerIds.remove(controllerId)
         managedPlayers[controllerId]?.player?.pause()
+        if (managedPlayers.values.none { it.player.isPlaying }) {
+            adaptivePreloadPolicy.interruptPlayback()
+        }
     }
 
     fun seekTo(controllerId: Int, positionMs: Long) {
@@ -440,7 +484,7 @@ internal class ExoPlayerManager(
         visibleGeneration += 1
         enforceVisibleWindowEviction()
         enforceTotalPlayerBudget()
-        schedulePreloadWindow()
+        schedulePreloadWindow(resume = true)
     }
 
     fun attachControllerToView(controllerId: Int, textureView: TextureView) {
@@ -487,11 +531,12 @@ internal class ExoPlayerManager(
         handleCriticalMemoryPressure()
     }
 
-    fun disposeAll() {
-        resetSession(ReleaseReasonMessage.ENGINE_DETACHED)
+    fun disposeAll(reason: ReleaseReasonMessage = ReleaseReasonMessage.ENGINE_DETACHED) {
+        resetSession(reason)
     }
 
-    private fun resetSession(reason: ReleaseReasonMessage) {
+    private fun resetSession(reason: ReleaseReasonMessage, keepCache: Boolean = false) {
+        preloadsSuspended = false
         preloadGeneration += 1
         preloadManagerGeneration += 1
         // Release shared preload components before their players.
@@ -512,6 +557,10 @@ internal class ExoPlayerManager(
         adaptivePreloadPolicy.reset()
         handler.removeCallbacks(positionTicker)
         tickerRunning = false
+        if (cacheEnabled && !keepCache) {
+            cacheEnabled = false
+            MediaCache.release()
+        }
     }
 
     fun cacheIdentities(sourceIds: List<String>): List<String> = sourceIds.mapNotNull { sourceId ->
@@ -520,8 +569,18 @@ internal class ExoPlayerManager(
 
     fun cacheIdentity(sourceId: String): String? = registry.source(sourceId)?.cacheIdentity
 
-    fun cacheStatus(sourceId: String, sourceIdentity: String?): CacheStatusMessage {
-        if (sourceIdentity == null) {
+    internal data class CacheStatusSnapshot(
+        val sourceIdentity: String,
+        val isProgressive: Boolean,
+        val rootCacheKey: String
+    )
+
+    fun cacheStatusSnapshot(sourceId: String): CacheStatusSnapshot? = registry.source(sourceId)?.let {
+        CacheStatusSnapshot(it.cacheIdentity, it.isProgressive, CacheIdentity.cacheKey(it, it.uri))
+    }
+
+    fun cacheStatus(sourceId: String, snapshot: CacheStatusSnapshot?): CacheStatusMessage {
+        if (snapshot == null) {
             return CacheStatusMessage(
                 sourceId = sourceId,
                 cachedBytes = 0,
@@ -529,13 +588,12 @@ internal class ExoPlayerManager(
                 isComplete = false
             )
         }
-        val cached = MediaCache.cachedBytes(sourceIdentity)
-        val total = MediaCache.contentLength(sourceIdentity)
+        val root = if (snapshot.isProgressive) MediaCache.rootStatus(snapshot.rootCacheKey) else null
         return CacheStatusMessage(
             sourceId = sourceId,
-            cachedBytes = cached,
-            totalBytes = total,
-            isComplete = total > 0 && cached >= total
+            cachedBytes = root?.cachedBytes ?: MediaCache.cachedBytes(snapshot.sourceIdentity),
+            totalBytes = root?.totalBytes ?: MediaCache.contentLength(snapshot.sourceIdentity),
+            isComplete = root?.isComplete ?: false
         )
     }
 
@@ -549,7 +607,7 @@ internal class ExoPlayerManager(
     /** Restores one step only after a full stable-playback interval. */
     private fun noteSteadyPlayback() {
         if (adaptivePreloadPolicy.recordSteadyPlayback(SystemClock.elapsedRealtime())) {
-            schedulePreloadWindow()
+            schedulePreloadWindow(resume = true)
         }
     }
 
@@ -562,15 +620,18 @@ internal class ExoPlayerManager(
     }
 
     private fun handleCriticalMemoryPressure() {
+        preloadsSuspended = true
         preloadGeneration += 1
-        adaptivePreloadPolicy.forceMinimum(SystemClock.elapsedRealtime())
+        adaptivePreloadPolicy.forceMinimum()
         preloadManager?.reset()
-        shrinkPooledPlayers(targetSize = 0)
         enforceVisibleWindowEviction(forceAggressive = true)
+        shrinkPooledPlayers(targetSize = 0)
     }
 
     /** Coalesces preload-window updates on the main looper. */
-    private fun schedulePreloadWindow() {
+    private fun schedulePreloadWindow(resume: Boolean = false) {
+        if (resume) preloadsSuspended = false
+        if (preloadsSuspended) return
         preloadGeneration += 1
         val generation = preloadGeneration
 
@@ -602,13 +663,12 @@ internal class ExoPlayerManager(
             return
         }
 
-        val keepAhead = if (forceAggressive) 0 else preloadAhead
-        val keepBehind = if (forceAggressive) 0 else preloadBehind
-        val visibleRank = registry.visibleRank() ?: return
+        val (keepAhead, keepBehind) = if (forceAggressive) 0 to 0
+            else registry.windowBudgets(preloadAhead, preloadBehind)
+        if (registry.visibleRank() == null) return
 
         val toEvict = managedPlayers.filterValues { managed ->
-            val rank = registry.source(managed.sourceId)?.rank
-            val outsideWindow = rank == null || (rank - visibleRank) !in -keepBehind..keepAhead
+            val outsideWindow = registry.isOutsideWindow(managed.sourceId, keepAhead, keepBehind)
             // Defer eviction until the next visibility generation.
             val measurable = forceAggressive ||
                 managed.createdAtVisibleGeneration != visibleGeneration
@@ -682,18 +742,25 @@ internal class ExoPlayerManager(
     /** Uses preloaded media with a player from the same preload manager. */
     private fun obtainPlayerFor(source: RegisteredSource): ExoPlayer {
         val player = obtainReusablePlayer()
-        // Media3 requires preloaded sources and their players to share one
-        // builder, so preloaded sources are only used with players the
-        // preload manager built.
-        val preloadedSource = if (playersFromPreloadManager.contains(player)) {
-            preloadManager?.mediaSourceFor(source)
-        } else {
-            null
-        }
-        if (preloadedSource != null) {
-            player.setMediaSource(preloadedSource)
-        } else {
-            player.setMediaSource(MediaCache.createMediaSource(source))
+        onPlayerObtained?.invoke(player)
+        try {
+            // Media3 requires preloaded sources and their players to share one
+            // builder, so preloaded sources are only used with players the
+            // preload manager built.
+            val preloadedSource = if (playersFromPreloadManager.contains(player)) {
+                preloadManager?.mediaSourceFor(source)
+            } else {
+                null
+            }
+            player.setMediaSource(
+                preloadedSource ?: MediaCache.createMediaSource(source, cacheEnabled)
+            )
+        } catch (error: Throwable) {
+            // The player belongs to no controller or pool yet; release it so a
+            // failed attempt cannot leak decoder and network resources.
+            playersFromPreloadManager.remove(player)
+            runCatching { player.release() }
+            throw error
         }
         return player
     }
@@ -745,6 +812,11 @@ internal class ExoPlayerManager(
                 }
                 if (player.isPlaying) {
                     metricsByController[controllerId]?.hasEverPlayed = true
+                }
+                if (managedPlayers.values.any { it.player.isPlaying }) {
+                    noteSteadyPlayback()
+                } else {
+                    adaptivePreloadPolicy.interruptPlayback()
                 }
                 val error = player.playerError
                 val status = mapPlaybackStatus(
@@ -816,6 +888,8 @@ internal class ExoPlayerManager(
     private fun emitPositions() {
         if (managedPlayers.values.any { it.player.isPlaying }) {
             noteSteadyPlayback()
+        } else {
+            adaptivePreloadPolicy.interruptPlayback()
         }
         for ((controllerId, managed) in managedPlayers) {
             val player = managed.player
@@ -864,6 +938,9 @@ internal class ExoPlayerManager(
         metricsByController.remove(controllerId)
         autoPausedControllerIds.remove(controllerId)
         recycleOrReleasePlayer(managed.player)
+        if (managedPlayers.values.none { it.player.isPlaying }) {
+            adaptivePreloadPolicy.interruptPlayback()
+        }
         onReleased(controllerId, reason)
     }
 

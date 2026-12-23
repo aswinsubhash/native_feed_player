@@ -4,8 +4,7 @@ package io.github.aswinsubhash.native_feed_player
  * Tracks in-flight cache operations so engine detach can fail their pending
  * Pigeon replies exactly once instead of posting to a dead messenger.
  *
- * All methods are called on the main thread; worker threads never touch this
- * state directly — results are delivered from the main handler.
+ * Workers check tokens before work; results are delivered from the main handler.
  */
 internal class PendingCacheOperations {
     private class Pending(val onDetached: () -> Unit)
@@ -49,6 +48,8 @@ internal class PendingCacheOperations {
             return pending.remove(token) != null
         }
     }
+
+    fun isPending(token: Long): Boolean = synchronized(lock) { pending.containsKey(token) }
 
     /**
      * Fails every pending operation through its registered [Pending.onDetached]

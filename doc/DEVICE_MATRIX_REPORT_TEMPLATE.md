@@ -21,6 +21,8 @@
 | Scenario | Pass/Fail | Notes |
 | --- | --- | --- |
 | fast fling churn |  |  |
+| playback pause/resume |  |  |
+| loop stability |  |  |
 | pause/resume app |  |  |
 | network loss/recovery |  |  |
 

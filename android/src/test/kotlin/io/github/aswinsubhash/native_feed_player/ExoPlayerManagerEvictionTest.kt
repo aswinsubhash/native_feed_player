@@ -162,12 +162,23 @@ internal class AdaptivePreloadPolicyTest {
         policy.recordRebuffer(5)
         assertEquals(0.25, policy.scale)
 
+        assertFalse(policy.recordSteadyPlayback(5))
         assertFalse(policy.recordSteadyPlayback(5 + AdaptivePreloadPolicy.RECOVERY_INTERVAL_MS - 1))
         assertTrue(policy.recordSteadyPlayback(5 + AdaptivePreloadPolicy.RECOVERY_INTERVAL_MS))
         assertEquals(0.5, policy.scale)
         assertFalse(policy.recordSteadyPlayback(5 + AdaptivePreloadPolicy.RECOVERY_INTERVAL_MS + 1))
         assertTrue(policy.recordSteadyPlayback(5 + 2 * AdaptivePreloadPolicy.RECOVERY_INTERVAL_MS))
         assertEquals(1.0, policy.scale)
+    }
+
+    @Test
+    fun recoveryDoesNotCountInterruptedPlayback() {
+        val policy = AdaptivePreloadPolicy()
+        policy.forceMinimum()
+        assertFalse(policy.recordSteadyPlayback(1))
+        policy.interruptPlayback()
+        assertFalse(policy.recordSteadyPlayback(100_000))
+        assertTrue(policy.recordSteadyPlayback(100_000 + AdaptivePreloadPolicy.RECOVERY_INTERVAL_MS))
     }
 }
 

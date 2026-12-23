@@ -137,6 +137,7 @@ public final class NativeFeedPlayerPlugin: NSObject, FlutterPlugin, NativeFeedPl
   private let metricsEvents = BufferedEventSink<MetricsEvent>()
   private let videoSizeEvents = BufferedEventSink<VideoSizeEvent>()
   private let lifecycleEvents = BufferedEventSink<ControllerLifecycleEvent>()
+  private var recentReleases: [ControllerLifecycleEvent] = []
 
   private var manager: AVPlayerManager?
   private var memoryWarningObserver: NSObjectProtocol?
@@ -203,7 +204,7 @@ public final class NativeFeedPlayerPlugin: NSObject, FlutterPlugin, NativeFeedPl
       NotificationCenter.default.removeObserver(observer)
       memoryWarningObserver = nil
     }
-    try? disposeAll()
+    try? disposeAll(reason: .engineDetached)
     stateEvents.detach()
     positionEvents.detach()
     metricsEvents.detach()
@@ -292,42 +293,36 @@ public final class NativeFeedPlayerPlugin: NSObject, FlutterPlugin, NativeFeedPl
 
   func play(request: ControllerRequest) throws {
     let controllerId = Int(request.controllerId)
-    if controllerId > 0 {
-      try managerOrThrow().play(controllerId: controllerId)
-    }
+    try managerForController(controllerId).play(controllerId: controllerId)
   }
 
   func pause(request: ControllerRequest) throws {
     let controllerId = Int(request.controllerId)
-    if controllerId > 0 {
-      try managerOrThrow().pause(controllerId: controllerId)
-    }
+    try managerForController(controllerId).pause(controllerId: controllerId)
   }
 
   func seekTo(request: SeekRequest) throws {
     let controllerId = Int(request.controllerId)
-    if controllerId > 0 {
-      try managerOrThrow().seekTo(controllerId: controllerId, positionMs: request.positionMs)
-    }
+    try managerForController(controllerId).seekTo(controllerId: controllerId, positionMs: request.positionMs)
   }
 
   func setVolume(request: ControllerDoubleRequest) throws {
-    try managerOrThrow().setVolume(controllerId: Int(request.controllerId), value: request.value)
+    try managerForController(Int(request.controllerId)).setVolume(controllerId: Int(request.controllerId), value: request.value)
   }
 
   func setMuted(request: ControllerFlagRequest) throws {
-    try managerOrThrow().setMuted(controllerId: Int(request.controllerId), value: request.value)
+    try managerForController(Int(request.controllerId)).setMuted(controllerId: Int(request.controllerId), value: request.value)
   }
 
   func setPlaybackSpeed(request: ControllerDoubleRequest) throws {
-    try managerOrThrow().setPlaybackSpeed(
+    try managerForController(Int(request.controllerId)).setPlaybackSpeed(
       controllerId: Int(request.controllerId),
       speed: request.value
     )
   }
 
   func setLooping(request: ControllerFlagRequest) throws {
-    try managerOrThrow().setLooping(
+    try managerForController(Int(request.controllerId)).setLooping(
       controllerId: Int(request.controllerId),
       looping: request.value
     )
@@ -455,22 +450,30 @@ public final class NativeFeedPlayerPlugin: NSObject, FlutterPlugin, NativeFeedPl
         details: nil
       )
     }
-    return textureOutputs.attach(
+    let textureId = textureOutputs.attach(
       controllerId: controllerId,
       player: player,
       onFirstPixel: { [weak manager] in
         manager?.markTextureFirstFrame(controllerId: controllerId)
       }
     )
+    manager.setTextureAttached(true, controllerId: controllerId)
+    return textureId
   }
 
   func detachTexture(request: ControllerRequest) throws {
-    textureOutputs?.detach(controllerId: Int(request.controllerId))
+    let controllerId = Int(request.controllerId)
+    textureOutputs?.detach(controllerId: controllerId)
+    manager?.setTextureAttached(false, controllerId: controllerId)
   }
 
   func disposeAll() throws {
+    try disposeAll(reason: .disposed)
+  }
+
+  private func disposeAll(reason: ReleaseReasonMessage) throws {
     textureOutputs?.clear()
-    try managerOrThrow().disposeAll()
+    try managerOrThrow().disposeAll(reason: reason)
     attachedControllerByViewId.removeAll()
   }
 
@@ -558,9 +561,10 @@ public final class NativeFeedPlayerPlugin: NSObject, FlutterPlugin, NativeFeedPl
       videoViews[viewId]?.renderView.setPlayer(nil)
       attachedControllerByViewId.removeValue(forKey: viewId)
     }
-    lifecycleEvents.emit(
-      ControllerLifecycleEvent(controllerId: Int64(controllerId), reason: reason)
-    )
+    let event = ControllerLifecycleEvent(controllerId: Int64(controllerId), reason: reason)
+    recentReleases.append(event)
+    if recentReleases.count > 64 { recentReleases.removeFirst() }
+    lifecycleEvents.emit(event)
   }
 
   private func handleVideoViewCreated(viewId: Int64, view: NativeVideoPlatformView) {
@@ -591,6 +595,17 @@ public final class NativeFeedPlayerPlugin: NSObject, FlutterPlugin, NativeFeedPl
     }
     return manager
   }
+
+  private func managerForController(_ id: Int) throws -> AVPlayerManager {
+    let manager = try managerOrThrow()
+    guard manager.player(for: id) != nil else {
+      throw PigeonError(
+        code: "controller_released", message: "Controller \(id) is no longer active.",
+        details: recentReleases.last(where: { $0.controllerId == Int64(id) })?.reason
+      )
+    }
+    return manager
+  }
 }
 
 extension FeedSourceMessage {
@@ -601,7 +616,8 @@ extension FeedSourceMessage {
       rank: Int(rank),
       kind: kind,
       headers: headers,
-      cacheKey: cacheKey
+      cacheKey: cacheKey,
+      trustedHeaderOrigins: trustedHeaderOrigins
     )
   }
 }

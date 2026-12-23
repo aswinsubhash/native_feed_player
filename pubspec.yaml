@@ -2,7 +2,7 @@ name: native_feed_player
 description: >-
   Native video playback for scrollable Flutter feeds, with direction-aware
   prebuffering, disk caching, player pooling, and playback quality metrics.
-version: 0.1.0
+version: 0.1.0-beta.1
 homepage: https://github.com/aswinsubhash/native_feed_player
 repository: https://github.com/aswinsubhash/native_feed_player
 issue_tracker: https://github.com/aswinsubhash/native_feed_player/issues
