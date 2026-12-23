@@ -173,7 +173,9 @@ final class CachingResourceLoader: NSObject {
     var pending: [AVAssetResourceLoadingRequest] = []
     var contentLength: Int64?
     var contentType: String?
-    var validator: String?
+    var etag: String?
+    var lastModified: String?
+    var validator: String? { etag ?? lastModified }
     var rangesSupported: Bool?
     var buffer = MediaRangeBuffer()
     var staging: Staging?
@@ -1157,9 +1159,20 @@ extension CachingResourceLoader: URLSessionDataDelegate {
   func accept(_ response: URLResponse, for fetch: Fetch, in transfer: Transfer) throws -> ResponseOutcome {
     let http = response as? HTTPURLResponse
     let status = http?.statusCode ?? 200
-    let validator = http?.value(forHTTPHeaderField: "ETag") ?? http?.value(forHTTPHeaderField: "Last-Modified")
-    if (status == 200 || status == 206), let validator, let known = transfer.validator, validator != known {
-      throw Self.error(.representationChanged, "Media changed on the server during playback.")
+    let etag = http?.value(forHTTPHeaderField: "ETag")
+    let lastModified = http?.value(forHTTPHeaderField: "Last-Modified")
+    if status == 200 || status == 206 {
+      let changed: Bool
+      if let etag, let known = transfer.etag {
+        changed = etag != known
+      } else if let lastModified, let known = transfer.lastModified {
+        changed = lastModified != known
+      } else {
+        changed = false
+      }
+      if changed {
+        throw Self.error(.representationChanged, "Media changed on the server during playback.")
+      }
     }
     switch status {
     case 206:
@@ -1199,9 +1212,8 @@ extension CachingResourceLoader: URLSessionDataDelegate {
     default:
       throw Self.httpError(statusCode: status)
     }
-    if transfer.validator == nil {
-      transfer.validator = validator
-    }
+    transfer.etag = transfer.etag ?? etag
+    transfer.lastModified = transfer.lastModified ?? lastModified
     if transfer.contentType == nil {
       transfer.contentType = Self.contentType(forMimeType: response.mimeType)
     }

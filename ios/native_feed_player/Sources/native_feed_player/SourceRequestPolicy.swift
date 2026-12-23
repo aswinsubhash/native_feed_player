@@ -12,13 +12,14 @@ struct SourceRequestPolicy {
     let port: Int
   }
 
-  /// Source headers to apply; Range stays under the loader's control.
+  /// Source headers to apply, excluding headers controlled by the loader.
   let headers: [String: String]
   private let sourceOrigin: Origin?
   private let trusted: Set<Origin>
 
   init(sourceURI: String, headers: [String: String], trustedOrigins: [String]) {
-    self.headers = MediaCacheIdentity.normalizedHeaders(headers).filter { $0.key != "range" }
+    let loaderHeaders: Set<String> = ["range", "accept-encoding", "if-range"]
+    self.headers = MediaCacheIdentity.normalizedHeaders(headers).filter { !loaderHeaders.contains($0.key) }
     sourceOrigin = URL(string: sourceURI).flatMap(Self.origin(of:))
     trusted = Set(
       trustedOrigins

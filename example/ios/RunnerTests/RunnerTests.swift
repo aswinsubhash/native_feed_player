@@ -2291,6 +2291,32 @@ final class CacheRegressionTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: reservation.url.path))
   }
 
+  func testAlternatingValidatorHeadersDoNotLookLikeRepresentationChanges() throws {
+    let uri = "https://example.invalid/alternate-validators.mp4"
+    let url = try XCTUnwrap(URL(string: uri))
+    let modified = "Thu, 10 Dec 2026 12:00:00 GMT"
+    let transfer = CachingResourceLoader.Transfer(
+      identity: uri, requestIdentity: uri, originalURL: url,
+      policy: SourceRequestPolicy(sourceURI: uri, headers: [:], trustedOrigins: []), client: nil
+    )
+    try loaderQueue.sync {
+      for (index, validators) in [["Last-Modified": modified], ["ETag": "\"movie\""], ["Last-Modified": modified]].enumerated() {
+        let start = Int64(index * 10)
+        var headers = validators
+        headers["Content-Range"] = "bytes \(start)-\(start + 9)/30"
+        let response = try XCTUnwrap(HTTPURLResponse(
+          url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: headers
+        ))
+        let fetch = CachingResourceLoader.Fetch(
+          task: URLSession.shared.dataTask(with: url), start: start, requestedEnd: start + 9, isFill: false
+        )
+        _ = try loader.accept(response, for: fetch, in: transfer)
+      }
+      XCTAssertEqual(transfer.validator, "\"movie\"")
+      XCTAssertEqual(transfer.lastModified, modified)
+    }
+  }
+
   func testErrorPageValidatorDoesNotTurnOptionalHTTPFailureIntoRepresentationChange() throws {
     let uri = "https://example.invalid/fill-response.mp4"
     let prepared = try XCTUnwrap(loader.prepareURL(for: uri, headers: [:]))
@@ -2311,7 +2337,7 @@ final class CacheRegressionTests: XCTestCase {
           originalURL: url, policy: SourceRequestPolicy(sourceURI: uri, headers: [:], trustedOrigins: []),
           client: nil
         )
-        transfer.validator = "movie"
+        transfer.etag = "movie"
         let fetch = CachingResourceLoader.Fetch(
           task: URLSession.shared.dataTask(with: url), start: 0, requestedEnd: 9, isFill: isFill
         )
@@ -2576,6 +2602,22 @@ final class SourceRequestPolicyTests: XCTestCase {
     policy.apply(to: &back)
     XCTAssertEqual(back.value(forHTTPHeaderField: "Authorization"), "Bearer secret")
     XCTAssertEqual(back.value(forHTTPHeaderField: "X-Api-Key"), "key-123")
+  }
+
+  func testSourceHeadersCannotOverrideLoaderHeaders() {
+    let uri = "https://media.test/v.mp4"
+    let policy = SourceRequestPolicy(
+      sourceURI: uri, headers: ["ACCEPT-Encoding": "gzip", "If-RANGE": "stale"], trustedOrigins: []
+    )
+    var request = URLRequest(url: URL(string: uri)!)
+    request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+    policy.apply(to: &request)
+    XCTAssertEqual(request.value(forHTTPHeaderField: "Accept-Encoding"), "identity")
+    XCTAssertNil(request.value(forHTTPHeaderField: "If-Range"))
+
+    request.setValue("\"current\"", forHTTPHeaderField: "If-Range")
+    policy.apply(to: &request)
+    XCTAssertEqual(request.value(forHTTPHeaderField: "If-Range"), "\"current\"")
   }
 
   func testTrustedOriginsPartitionAuthenticatedIdentitiesOnly() {
