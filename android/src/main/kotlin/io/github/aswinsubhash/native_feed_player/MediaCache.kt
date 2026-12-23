@@ -216,6 +216,8 @@ internal object MediaCache {
             synchronized(directoryLock) {
                 if (generation == configureGeneration) {
                     openCache(context, maxBytes, generation, future)
+                } else {
+                    future.complete(null)
                 }
             }
         }
@@ -340,8 +342,6 @@ internal object MediaCache {
 
     fun evictCachedMedia(context: Context, identities: Set<String>?, isCurrent: () -> Boolean = { true }) {
         if (identities != null && identities.isEmpty()) return
-        val opening = readiness
-        if (!opening.isDone) opening.get(CACHE_READY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         synchronized(directoryLock) {
             synchronized(this) {
                 if (!isCurrent()) return
@@ -350,7 +350,6 @@ internal object MediaCache {
                     removeCachedMedia(current, identities)
                     return
                 }
-                check(readiness.isDone) { "Media cache is opening" }
                 val appContext = context.applicationContext
                 val dir = File(appContext.cacheDir, CACHE_DIRECTORY)
                 if (!dir.exists()) return

@@ -253,6 +253,33 @@ internal class MediaCacheTest {
     }
 
     @Test
+    fun evictionQueuedBeforeConfigureClearsPersistedMedia() {
+        MediaCache.configure(context, 1024L * 1024, Runnable::run)
+        val source = source()
+        cacheBytes(CacheIdentity.cacheKey(source, source.uri), byteArrayOf(1, 2, 3))
+        MediaCache.teardown()
+
+        val tasks = mutableListOf<Runnable>()
+        tasks += Runnable { MediaCache.evictCachedMedia(context, null) }
+        MediaCache.configure(context, 1024L * 1024) { tasks.add(it) }
+        tasks.forEach(Runnable::run)
+        assertTrue(MediaCache.isReady)
+        assertEquals(0L, MediaCache.usageBytes())
+    }
+
+    @Test
+    fun supersededConfigureNotifiesItsWaiters() {
+        val tasks = mutableListOf<Runnable>()
+        val notifications = mutableListOf<SimpleCache?>()
+        MediaCache.configure(context, 1024L * 1024) { tasks.add(it) }
+        MediaCache.onReady(Runnable::run) { notifications.add(it) }
+        MediaCache.configure(context, 2048L * 1024) { tasks.add(it) }
+        tasks.forEach(Runnable::run)
+        assertEquals(listOf<SimpleCache?>(null), notifications)
+        assertTrue(MediaCache.isReady)
+    }
+
+    @Test
     fun failedInternalCacheInitializationIsNotPublishedAndCanRetry() {
         val impossible = java.io.File.createTempFile("unavailable", "cache", context.cacheDir)
         val invalid = java.io.File(impossible, "child")
